@@ -2,13 +2,15 @@ import { Flag } from "@/flag/flag"
 
 export const TEXT_NGRAM_MAX_RECOVERY = 2
 
+const STRUCTURAL_CHARS = /^[|│├└─┌┐┘└┬┴═║╔╗╚╝╠╣╦╩╬▼▲►◄•\-=*>#`┌┐└┘├┤┬┴┼─━┃┏┓┗┛┣┫┳┻╋]+$/
+
 export function tokenizeForNgram(text: string): string[] {
   return text
     .toLowerCase()
     .replace(/\s+/g, " ")
     .trim()
     .split(" ")
-    .filter(Boolean)
+    .filter((t) => Boolean(t) && !STRUCTURAL_CHARS.test(t))
 }
 
 export function detectRepeatedNgram(tokens: readonly string[], n: number, threshold: number): boolean {

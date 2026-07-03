@@ -206,6 +206,89 @@ describe("Sandbox prelude (parallel/pipeline/args)", () => {
   })
 })
 
+describe("Sandbox prelude (verify)", () => {
+  test("all-pass converges when all agents pass", async () => {
+    const body = `return await verify([
+      () => Promise.resolve("OK-1"),
+      () => Promise.resolve("OK-2"),
+    ], { convergeOn: "all-pass", maxRounds: 3 })`
+    const result = await evalScript(body, {}) as { converged: boolean; round: number; results: unknown[] }
+    expect(result.converged).toBe(true)
+    expect(result.round).toBe(0)
+    expect(result.results).toEqual(["OK-1", "OK-2"])
+  })
+
+  test("all-pass does not converge when one fails", async () => {
+    const body = `return await verify([
+      () => Promise.resolve("OK"),
+      () => Promise.resolve("FAIL: security issue"),
+    ], { convergeOn: "all-pass", maxRounds: 2 })`
+    const result = await evalScript(body, {}) as { converged: boolean; round: number; results: unknown[] }
+    expect(result.converged).toBe(false)
+    expect(result.round).toBe(1)
+    expect(result.results).toEqual(["OK", "FAIL: security issue"])
+  })
+
+  test("majority converges with 2 out of 3 passing", async () => {
+    const body = `return await verify([
+      () => Promise.resolve("OK"),
+      () => Promise.resolve("FAIL: minor issue"),
+      () => Promise.resolve("OK"),
+    ], { convergeOn: "majority", maxRounds: 3 })`
+    const result = await evalScript(body, {}) as { converged: boolean; round: number; results: unknown[] }
+    expect(result.converged).toBe(true)
+    expect(result.round).toBe(0)
+    expect(result.results).toEqual(["OK", "FAIL: minor issue", "OK"])
+  })
+
+  test("any-pass converges with at least one pass", async () => {
+    const body = `return await verify([
+      () => Promise.resolve("FAIL: bad"),
+      () => Promise.resolve("OK"),
+      () => Promise.resolve("FAIL: bad"),
+    ], { convergeOn: "any-pass", maxRounds: 1 })`
+    const result = await evalScript(body, {}) as { converged: boolean; round: number; results: unknown[] }
+    expect(result.converged).toBe(true)
+    expect(result.round).toBe(0)
+  })
+
+  test("default opts are all-pass and 3 rounds", async () => {
+    const body = `return await verify([() => Promise.resolve("OK")])`
+    const result = await evalScript(body, {}) as { converged: boolean; round: number; results: unknown[] }
+    expect(result.converged).toBe(true)
+    expect(result.round).toBe(0)
+  })
+
+  test("null result counts as a failure", async () => {
+    const body = `return await verify([
+      () => Promise.resolve("OK"),
+      () => Promise.resolve(null),
+    ], { convergeOn: "all-pass", maxRounds: 1 })`
+    const result = await evalScript(body, {}) as { converged: boolean; round: number; results: unknown[] }
+    expect(result.converged).toBe(false)
+  })
+
+  test("verify works with agent() hook for adversarial review", async () => {
+    const hooks = {
+      agent: async (prompt: unknown) => {
+        const p = String(prompt)
+        if (p.includes("security")) return { reject: false, reason: "clean" }
+        if (p.includes("performance")) return "FAIL: O(n²) complexity"
+        return { reject: false, reason: "correct" }
+      },
+    }
+    const body = `return await verify([
+      () => agent("security review"),
+      () => agent("performance review"),
+      () => agent("correctness review"),
+    ], { convergeOn: "majority", maxRounds: 3 })`
+    const result = await evalScript(body, hooks) as { converged: boolean; round: number; results: unknown[] }
+    expect(result.converged).toBe(true)
+    expect(result.round).toBe(0)
+    expect(result.results[1]).toBe("FAIL: O(n²) complexity")
+  })
+})
+
 describe("Sandbox unsettled-hook hygiene", () => {
   test("a fire-and-forget hook call (no await) does not abort the process", async () => {
     // The script returns immediately while agent() is still in flight.

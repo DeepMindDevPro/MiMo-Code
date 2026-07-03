@@ -36,6 +36,7 @@ function supportsImageInput(model: Provider.Model): boolean {
 
 export const OUTPUT_TOKEN_MAX = Flag.MIMOCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX || 32_000
 const MIMO_OUTPUT_TOKEN_MAX = 128_000
+const GLM52_OUTPUT_TOKEN_MAX = 131_072
 
 // Maps npm package to the key the AI SDK expects for providerOptions
 function sdkKey(npm: string): string | undefined {
@@ -511,6 +512,7 @@ export function temperature(model: Provider.Model) {
   if (id.includes("gemini")) return 1.0
   if (id.includes("glm-4.6")) return 1.0
   if (id.includes("glm-4.7")) return 1.0
+  if (id.includes("glm-5")) return 1.0
   if (id.includes("minimax-m2")) return 1.0
   if (id.includes("mimo")) return 1.0
   if (id.includes("kimi-k2")) {
@@ -563,7 +565,7 @@ export function variants(model: Provider.Model): Record<string, Record<string, a
   if (
     id.includes("deepseek") ||
     id.includes("minimax") ||
-    id.includes("glm") ||
+    id.includes("glm-4") ||
     id.includes("mistral") ||
     id.includes("kimi") ||
     id.includes("k2p5") ||
@@ -1167,6 +1169,9 @@ export function providerOptions(model: Provider.Model, options: { [x: string]: a
 export function maxOutputTokens(model: Provider.Model): number {
   if (model.providerID === "mimo" || model.providerID === "xiaomi" || model.id.toLowerCase().includes("mimo")) {
     return MIMO_OUTPUT_TOKEN_MAX
+  }
+  if (model.providerID === "glm52") {
+    return model.limit.output || GLM52_OUTPUT_TOKEN_MAX
   }
   return Math.min(model.limit.output, OUTPUT_TOKEN_MAX) || OUTPUT_TOKEN_MAX
 }

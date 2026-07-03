@@ -8,18 +8,22 @@ const COMPACTION_BUFFER = 20_000
 // Cap the output reservation so models with large output windows (e.g. 32K, 64K)
 // don't strangle the usable input window. 20K covers >99.99% of compaction
 // summary outputs based on production telemetry of summary token counts.
-const OUTPUT_CAP = 20_000
+// For models with very large output limits (e.g. GLM-5.2 128K), use the full
+// output limit as reserve to avoid API 400 in shared context-window designs.
+const OUTPUT_CAP_MIN = 20_000
+const LARGE_OUTPUT_THRESHOLD = 50_000
 
 export function usable(input: { cfg: Config.Info; model: Provider.Model }) {
   const context = input.model.limit.context
   if (context === 0) return 0
 
+  const maxOutput = ProviderTransform.maxOutputTokens(input.model)
   const reserved =
-    input.cfg.compaction?.reserved ?? Math.min(COMPACTION_BUFFER, ProviderTransform.maxOutputTokens(input.model))
-  const outputReserve = Math.min(ProviderTransform.maxOutputTokens(input.model), OUTPUT_CAP)
+    input.cfg.compaction?.reserved ?? Math.min(COMPACTION_BUFFER, maxOutput)
+  const outputReserve = maxOutput > LARGE_OUTPUT_THRESHOLD ? maxOutput : Math.min(maxOutput, OUTPUT_CAP_MIN)
 
   return input.model.limit.input
-    ? Math.max(0, input.model.limit.input - reserved)
+    ? Math.max(0, input.model.limit.input - outputReserve - reserved)
     : Math.max(0, context - outputReserve - reserved)
 }
 

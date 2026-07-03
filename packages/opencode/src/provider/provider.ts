@@ -32,6 +32,23 @@ import { ModelID, ProviderID } from "./schema"
 
 const log = Log.create({ service: "provider" })
 const DEFAULT_CONTEXT_WINDOW = 1_000_000
+
+const GLM52_STRIP_FIELDS = new Set([
+  "cache_control", "eager_input_streaming", "output_config",
+  "speed", "inference_geo", "metadata", "mcp_servers",
+  "container", "context_management",
+])
+function stripGlm52Fields(obj: any): any {
+  if (Array.isArray(obj)) return obj.map(stripGlm52Fields)
+  if (obj && typeof obj === "object") {
+    const clean: Record<string, any> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      if (!GLM52_STRIP_FIELDS.has(k)) clean[k] = stripGlm52Fields(v)
+    }
+    return clean
+  }
+  return obj
+}
 // Reserved built-in model tiers: always resolve, falling back to the default
 // model when not configured in `model_groups` (zero-config never errors).
 const BUILTIN_TIERS = new Set(["ultra", "standard", "lite"])
@@ -160,6 +177,36 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         options: {
           headers: {
             "anthropic-beta": "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14",
+          },
+        },
+      }),
+    glm52: () =>
+      Effect.succeed({
+        autoload: false,
+        options: {
+          headers: {
+            "anthropic-version": "2023-06-01",
+          },
+          fetch: async (input: any, init?: any) => {
+            if (init?.headers) {
+              const headers = new Headers(init.headers)
+              const apiKeyValue = headers.get("x-api-key")
+              if (apiKeyValue && !headers.has("Authorization")) {
+                headers.delete("x-api-key")
+                headers.set("Authorization", `Bearer ${apiKeyValue}`)
+              }
+              headers.delete("anthropic-beta")
+              init.headers = headers
+            }
+            if (init?.body && typeof init.body === "string") {
+              try {
+                const body = JSON.parse(init.body)
+                init.body = JSON.stringify(stripGlm52Fields(body))
+              } catch {
+                // If body is not valid JSON, leave as-is
+              }
+            }
+            return fetch(input, init)
           },
         },
       }),
@@ -1464,7 +1511,13 @@ const layer: Layer.Layer<
         })
 
         if (baseURL !== undefined) options["baseURL"] = baseURL
-        if (options["apiKey"] === undefined && provider.key) options["apiKey"] = provider.key
+        if (options["apiKey"] === undefined && options["authToken"] === undefined && provider.key) {
+          if (model.providerID === "glm52") {
+            options["authToken"] = provider.key
+          } else {
+            options["apiKey"] = provider.key
+          }
+        }
         if (model.headers)
           options["headers"] = {
             ...options["headers"],
@@ -1502,6 +1555,39 @@ const layer: Layer.Layer<
 
           const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
           if (combined) opts.signal = combined
+
+          // GLM-5.2 proxy: strip Anthropic-specific fields the proxy does not support.
+          // IMPORTANT: keep `thinking` — GLM-5.2 is a reasoning model and rejects
+          // requests without it with 400.
+          if (model.providerID === "glm52" && opts.body && opts.method === "POST") {
+            try {
+              const body = JSON.parse(opts.body as string)
+              opts.body = JSON.stringify(stripGlm52Fields(body))
+              // Inject reasoning_effort for GLM-5.2 (only GLM-5.2+ supports this param)
+              try {
+                const parsed = JSON.parse(opts.body as string)
+                if (!parsed.reasoning_effort) {
+                  parsed.reasoning_effort = process.env.CODEWHALE_REASONING_EFFORT || "max"
+                }
+                // Enable preserved thinking: GLM-5.2 Coding Plan default is on,
+                // standard API default is off. Preserved thinking improves multi-turn
+                // tool-call reasoning coherence and cache hit rate.
+                if (parsed.thinking && parsed.thinking.clear_thinking === undefined) {
+                  parsed.thinking.clear_thinking = false
+                }
+                opts.body = JSON.stringify(parsed)
+              } catch {
+                // body not valid JSON — leave as-is
+              }
+            } catch {
+              // body not valid JSON — leave as-is
+            }
+            if (opts.headers) {
+              const h = new Headers(opts.headers as HeadersInit)
+              h.delete("anthropic-beta")
+              opts.headers = h
+            }
+          }
 
           // Strip openai itemId metadata following what codex does
           if (model.api.npm === "@ai-sdk/openai" && opts.body && opts.method === "POST") {

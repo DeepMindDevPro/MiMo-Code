@@ -100,6 +100,9 @@ export async function create(input: { serverID: string; server: LSPServer.Handle
           didChangeWatchedFiles: {
             dynamicRegistration: true,
           },
+          symbol: {
+            dynamicRegistration: true,
+          },
         },
         textDocument: {
           synchronization: {
@@ -108,6 +111,28 @@ export async function create(input: { serverID: string; server: LSPServer.Handle
           },
           publishDiagnostics: {
             versionSupport: true,
+          },
+          hover: {
+            dynamicRegistration: true,
+          },
+          definition: {
+            dynamicRegistration: true,
+          },
+          references: {
+            dynamicRegistration: true,
+          },
+          implementation: {
+            dynamicRegistration: true,
+          },
+          documentSymbol: {
+            dynamicRegistration: true,
+            hierarchicalDocumentSymbolSupport: true,
+          },
+          codeAction: {
+            dynamicRegistration: true,
+          },
+          callHierarchy: {
+            dynamicRegistration: true,
           },
         },
       },

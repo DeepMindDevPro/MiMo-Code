@@ -10,7 +10,7 @@ import { testEffect } from "../lib/effect"
 const it = testEffect(Layer.mergeAll(LSP.defaultLayer, CrossSpawnSpawner.defaultLayer))
 
 describe("lsp.spawn", () => {
-  it.live("does not spawn builtin LSP for files outside instance", () =>
+  it.live("spawns builtin LSP for files outside instance (boundary removed, permission-gated at tool layer)", () =>
     provideTmpdirInstance(
       (dir) =>
         LSP.Service.use((lsp) =>
@@ -24,7 +24,7 @@ describe("lsp.spawn", () => {
                 line: 0,
                 character: 0,
               })
-              expect(spy).toHaveBeenCalledTimes(0)
+              expect(spy).toHaveBeenCalled()
             } finally {
               spy.mockRestore()
             }

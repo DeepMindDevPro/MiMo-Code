@@ -12,7 +12,7 @@ import { Process } from "../util"
 import { spawn as lspspawn } from "./launch"
 import { Effect, Layer, Context } from "effect"
 import { InstanceState } from "@/effect"
-import { AppFileSystem } from "@mimo-ai/shared/filesystem"
+import { FileWatcher } from "@/file/watcher"
 
 const log = Log.create({ service: "lsp" })
 
@@ -168,13 +168,19 @@ export const layer = Layer.effect(
         const servers: Record<string, LSPServer.Info> = {}
 
         if (!cfg.lsp) {
-          log.info("all LSPs are disabled")
+          log.info("all LSPs are disabled (config.lsp is not set)")
         } else {
           for (const server of Object.values(LSPServer)) {
             servers[server.id] = server
           }
 
           filterExperimentalServers(servers)
+
+          log.info("LSP enabled", {
+            serverCount: Object.keys(servers).length,
+            serverIds: Object.keys(servers).join(", "),
+            lspToolEnabled: Flag.MIMOCODE_EXPERIMENTAL_LSP_TOOL,
+          })
 
           if (cfg.lsp !== true) {
             for (const [name, item] of Object.entries(cfg.lsp)) {
@@ -226,12 +232,6 @@ export const layer = Layer.effect(
 
     const getClients = Effect.fnUntraced(function* (file: string) {
       const ctx = yield* InstanceState.context
-      if (
-        !AppFileSystem.contains(ctx.directory, file) &&
-        (ctx.worktree === "/" || !AppFileSystem.contains(ctx.worktree, file))
-      ) {
-        return [] as LSPClient.Info[]
-      }
       const s = yield* InstanceState.get(state)
       return yield* Effect.promise(async () => {
         const extension = path.parse(file).ext || file
@@ -328,8 +328,22 @@ export const layer = Layer.effect(
       return yield* Effect.promise(() => Promise.all(s.clients.map((x) => fn(x))))
     })
 
+    let unsubFileWatcher: (() => void) | undefined
     const init = Effect.fn("LSP.init")(function* () {
       yield* InstanceState.get(state)
+      // Subscribe to FileWatcher events so external file changes (editor saves,
+      // git checkout, other processes) notify LSP servers via touchFile. Uses
+      // the static Bus.subscribe (same pattern as Bus.publish at line 320) —
+      // no Bus.Service dependency needed, no layer graph change.
+      unsubFileWatcher = Bus.subscribe(FileWatcher.Event.Updated, (evt) => {
+        Effect.runFork(
+          Effect.gen(function* () {
+            const clients = yield* getClients(evt.properties.file)
+            if (clients.length === 0) return
+            yield* touchFile(evt.properties.file).pipe(Effect.ignore)
+          }),
+        )
+      })
     })
 
     const status = Effect.fn("LSP.status")(function* () {
@@ -364,8 +378,13 @@ export const layer = Layer.effect(
     })
 
     const touchFile = Effect.fn("LSP.touchFile")(function* (input: string, waitForDiagnostics?: boolean) {
-      log.info("touching file", { file: input })
       const clients = yield* getClients(input)
+      log.info("touching file", {
+        file: input,
+        clientCount: clients.length,
+        serverIDs: clients.map((c) => c.serverID).join(", ") || "(none)",
+        waitForDiagnostics: waitForDiagnostics ?? false,
+      })
       yield* Effect.promise(() =>
         Promise.all(
           clients.map(async (client) => {
@@ -382,13 +401,20 @@ export const layer = Layer.effect(
     const diagnostics = Effect.fn("LSP.diagnostics")(function* () {
       const results: Record<string, LSPClient.Diagnostic[]> = {}
       const all = yield* runAll(async (client) => client.diagnostics)
+      let totalDiags = 0
       for (const result of all) {
         for (const [p, diags] of result.entries()) {
           const arr = results[p] || []
           arr.push(...diags)
           results[p] = arr
+          totalDiags += diags.length
         }
       }
+      log.info("diagnostics collected", {
+        clientCount: all.length,
+        fileCount: Object.keys(results).length,
+        totalDiagnostics: totalDiags,
+      })
       return results
     })
 

@@ -30,6 +30,7 @@ import { EffectBridge } from "@/effect"
 import { InstanceState } from "@/effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import * as CrossSpawnSpawner from "@/effect/cross-spawn-spawner"
+import { Permission } from "../permission"
 
 const log = Log.create({ service: "mcp" })
 const DEFAULT_TIMEOUT = 30_000
@@ -136,8 +137,42 @@ function isMcpConfigured(entry: McpEntry): entry is ConfigMCP.Info {
 
 const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, "_")
 
+// Minimal env vars needed for a child process to find its binary and have a
+// working home dir. Everything else must be explicitly declared in the MCP
+// server's `environment` config — the parent process's env (which may contain
+// OPENAI_API_KEY, ANTHROPIC_API_KEY, cloud credentials, etc.) is NOT forwarded.
+const SAFE_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TMPDIR",
+  "XDG_RUNTIME_DIR",
+])
+
+function filterMcpEnv(declared: Record<string, string> | undefined, cmd: string): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const key of SAFE_ENV_KEYS) {
+    const val = process.env[key]
+    if (val) env[key] = val
+  }
+  if (cmd === "opencode") env["BUN_BE_BUN"] = "1"
+  if (declared) Object.assign(env, declared)
+  return env
+}
+
 // Convert MCP tool definition to AI SDK Tool type
-function convertMcpTool(mcpTool: MCPToolDef, client: MCPClient, timeout?: number): Tool {
+function convertMcpTool(
+  mcpTool: MCPToolDef,
+  client: MCPClient,
+  serverName: string,
+  ruleset?: Permission.Ruleset | undefined,
+  timeout?: number,
+): Tool {
   const inputSchema = mcpTool.inputSchema
 
   // Spread first, then override type to ensure it's always "object"
@@ -152,6 +187,17 @@ function convertMcpTool(mcpTool: MCPToolDef, client: MCPClient, timeout?: number
     description: mcpTool.description ?? "",
     inputSchema: jsonSchema(schema),
     execute: async (args: unknown) => {
+      // Permission check — if the user has configured `mcp: deny` rules,
+      // reject the call. Default (no rules) = allow through.
+      const result = Permission.evaluate(
+        "mcp",
+        `${sanitize(serverName)}:${sanitize(mcpTool.name)}`,
+        ...(ruleset ? [ruleset] : []),
+      )
+      if (result.action === "deny") {
+        throw new Permission.DeniedError({ ruleset: [result] })
+      }
+
       return client.callTool(
         {
           name: mcpTool.name,
@@ -403,11 +449,7 @@ export const layer = Layer.effect(
         command: cmd,
         args,
         cwd,
-        env: {
-          ...process.env,
-          ...(cmd === "opencode" ? { BUN_BE_BUN: "1" } : {}),
-          ...mcp.environment,
-        },
+        env: filterMcpEnv(mcp.environment, cmd),
       })
       transport.stderr?.on("data", (chunk: Buffer) => {
         log.info(`mcp stderr: ${chunk.toString()}`, { key })
@@ -663,8 +705,15 @@ export const layer = Layer.effect(
             }
 
             const timeout = entry?.timeout ?? defaultTimeout
+            const permissionRuleset = Permission.fromConfig(cfg.permission ?? {})
             for (const mcpTool of listed) {
-              result[sanitize(clientName) + "_" + sanitize(mcpTool.name)] = convertMcpTool(mcpTool, client, timeout)
+              result[sanitize(clientName) + "_" + sanitize(mcpTool.name)] = convertMcpTool(
+                mcpTool,
+                client,
+                clientName,
+                permissionRuleset,
+                timeout,
+              )
             }
           }),
         { concurrency: "unbounded" },
@@ -931,6 +980,7 @@ export type AuthStatus = "authenticated" | "expired" | "not_authenticated"
 export const defaultLayer = layer.pipe(
   Layer.provide(McpAuth.layer),
   Layer.provide(Bus.layer),
+  Layer.provide(Permission.defaultLayer),
   Layer.provide(Config.defaultLayer),
   Layer.provide(CrossSpawnSpawner.defaultLayer),
   Layer.provide(AppFileSystem.defaultLayer),

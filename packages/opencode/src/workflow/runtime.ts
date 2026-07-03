@@ -41,6 +41,15 @@ const DEFAULT_MAX_CONCURRENT = 16
  * so the fault surfaces at the root run the user launched. */
 const WORKFLOW_STRUCTURAL_ERROR = "WorkflowStructuralError"
 
+const HANDOFF_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    result: { type: "string", description: "The work output" },
+    handoff: { type: "string", description: "What was done, key decisions, concerns, and suggestions for next steps" },
+  },
+  required: ["result", "handoff"],
+}
+
 type RunStatus = "running" | "completed" | "failed" | "cancelled"
 
 export type RunOutcome =
@@ -139,6 +148,7 @@ interface AgentOpts {
    *  default (never throws to the guest). */
   model?: string
   schema?: Record<string, unknown>
+  handoff?: boolean
   isolation?: "worktree"
   label?: string
   phase?: string
@@ -817,6 +827,7 @@ export const layer = Layer.effect(
 
       const agent: HostFn = (prompt: unknown, opts?: unknown) => {
         const o = (opts ?? {}) as AgentOpts
+        if (o.handoff && !o.schema) o.schema = HANDOFF_SCHEMA
         const promptStr = String(prompt)
         // Isolated agents are never journaled in v1 (their deliverable is a
         // worktree the journal can't reconstruct) — always spawn.
@@ -982,7 +993,9 @@ export const layer = Layer.effect(
                 // A child may narrow its workspace to a subdir but never widen it
                 // beyond the parent's root — resolveInWorkspace throws on escape
                 // (a script-logic error → fail loud), same posture as the jail itself.
-                workspace: o.workspace ? resolveInWorkspace(workspaceRoot, String(o.workspace)) : workspaceRoot,
+                workspace: o.workspace
+                  ? yield* Effect.promise(() => resolveInWorkspace(workspaceRoot, String(o.workspace)))
+                  : workspaceRoot,
                 maxConcurrentAgents: o.maxConcurrentAgents,
                 scriptDeadlineMs: input.scriptDeadlineMs,
                 // Extend the nesting context for the child (T12): append this child to

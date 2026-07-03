@@ -216,6 +216,17 @@ const discoverSkills = Effect.fnUntraced(function* (
   }
 
   for (const url of cfg.skills?.urls ?? []) {
+    // Validate remote skill URLs — block non-HTTPS and invalid URLs
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol !== "https:") {
+        log.warn("remote skill URL is not HTTPS, skipping", { url, protocol: parsed.protocol })
+        continue
+      }
+    } catch {
+      log.warn("invalid remote skill URL, skipping", { url })
+      continue
+    }
     const pulledDirs = yield* discovery.pull(url)
     for (const dir of pulledDirs) {
       yield* scan(state, dir, SKILL_PATTERN)

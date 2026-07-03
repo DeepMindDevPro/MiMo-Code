@@ -1,5 +1,7 @@
 import z from "zod"
 import { setTimeout as sleep } from "node:timers/promises"
+import os from "os"
+import path from "path"
 import { fn } from "@/util/fn"
 import { Database, asc, eq, inArray } from "@/storage"
 import { Project } from "@/project"
@@ -111,8 +113,16 @@ export const create = fn(CreateInput, async (input) => {
       .run()
   })
 
+  // Write credentials to a temp file (mode 0600) and pass the path instead of
+  // serializing them into the env. /proc/<pid>/environ and ps -E can read env
+  // vars of any same-uid process; a temp file with 0600 is only readable by
+  // the owner. The workspace process reads it via MIMOCODE_AUTH_FILE on boot.
+  const authData = JSON.stringify(await AppRuntime.runPromise(Auth.Service.use((auth) => auth.all())))
+  const authFile = path.join(os.tmpdir(), `mimocode-auth-${crypto.randomUUID()}.json`)
+  await Filesystem.write(authFile, authData, 0o600)
+
   const env = {
-    MIMOCODE_AUTH_CONTENT: JSON.stringify(await AppRuntime.runPromise(Auth.Service.use((auth) => auth.all()))),
+    MIMOCODE_AUTH_FILE: authFile,
     MIMOCODE_WORKSPACE_ID: config.id,
     MIMOCODE_EXPERIMENTAL_WORKSPACES: "true",
     OTEL_EXPORTER_OTLP_HEADERS: process.env.OTEL_EXPORTER_OTLP_HEADERS,

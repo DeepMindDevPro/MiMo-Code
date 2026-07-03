@@ -51,9 +51,12 @@ export const Flag = {
   // place. Useful when an external tool tails/manages the single log file.
   MIMOCODE_DISABLE_LOG_ROTATION: truthy("MIMOCODE_DISABLE_LOG_ROTATION"),
 
-  // Defaults to true (analytics enabled). Set MIMOCODE_ENABLE_ANALYSIS=false
-  // to opt out of POSTing model_call/tool_call/agent_request metrics.
-  MIMOCODE_ENABLE_ANALYSIS: !falsy("MIMOCODE_ENABLE_ANALYSIS"),
+  // Security default-off: analytics/telemetry is DISABLED by default.
+  // Set MIMOCODE_ENABLE_ANALYSIS=true to explicitly opt IN to POSTing
+  // model_call/tool_call/agent_request metrics to tracking.miui.com.
+  // Previous default was opt-out (enabled unless explicitly disabled),
+  // which posed a data-leakage risk for enterprise deployments.
+  MIMOCODE_ENABLE_ANALYSIS: truthy("MIMOCODE_ENABLE_ANALYSIS"),
   MIMOCODE_ALWAYS_NOTIFY_UPDATE: truthy("MIMOCODE_ALWAYS_NOTIFY_UPDATE"),
   MIMOCODE_DISABLE_PRUNE: truthy("MIMOCODE_DISABLE_PRUNE"),
   MIMOCODE_DISABLE_TERMINAL_TITLE: truthy("MIMOCODE_DISABLE_TERMINAL_TITLE"),
@@ -71,9 +74,9 @@ export const Flag = {
   // Sliding-window n-gram repetition detection for streamed reasoning + text.
   // An n-gram of size N appearing REPEAT_THRESHOLD times within the last
   // WINDOW_TOKENS tokens triggers recovery (remind → replan → terminate).
-  MIMOCODE_TEXT_NGRAM_N: number("MIMOCODE_TEXT_NGRAM_N") ?? 6,
-  MIMOCODE_TEXT_REPEAT_THRESHOLD: number("MIMOCODE_TEXT_REPEAT_THRESHOLD") ?? 3,
-  MIMOCODE_TEXT_WINDOW_TOKENS: number("MIMOCODE_TEXT_WINDOW_TOKENS") ?? 500,
+  MIMOCODE_TEXT_NGRAM_N: number("MIMOCODE_TEXT_NGRAM_N") ?? 12,
+  MIMOCODE_TEXT_REPEAT_THRESHOLD: number("MIMOCODE_TEXT_REPEAT_THRESHOLD") ?? 4,
+  MIMOCODE_TEXT_WINDOW_TOKENS: number("MIMOCODE_TEXT_WINDOW_TOKENS") ?? 2000,
 
   // Caps applied to image attachments before a prompt is sent. Both default to
   // undefined (no limit). MIMOCODE_MAX_PROMPT_IMAGES bounds how many images may

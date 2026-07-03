@@ -289,7 +289,12 @@ export const getUsage = (input: { model: Provider.Model; usage: LanguageModelUsa
   const reasoningTokens = safe(input.usage.outputTokenDetails?.reasoningTokens ?? input.usage.reasoningTokens ?? 0)
 
   const cacheReadInputTokens = safe(
-    input.usage.inputTokenDetails?.cacheReadTokens ?? input.usage.cachedInputTokens ?? 0,
+    input.usage.inputTokenDetails?.cacheReadTokens ??
+      input.usage.cachedInputTokens ??
+      // Zhipu/GLM-5.2 format: usage.prompt_tokens_details.cached_tokens (via Anthropic compat)
+      // @ts-expect-error — prompt_tokens_details is not in AI SDK types
+      input.metadata?.["anthropic"]?.["prompt_tokens_details"]?.["cached_tokens"] ??
+      0,
   )
   const cacheWriteInputTokens = safe(
     Number(

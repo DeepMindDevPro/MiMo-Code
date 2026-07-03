@@ -7,9 +7,10 @@ operation "cancel": cancel a running workflow by run_id (best-effort; in-flight 
 operation "resume": re-launch a persisted workflow by run_id under the same run_id (re-runs its script; a convergent script does less work the second time).
 
 Inside the script you can call:
-- agent(prompt, opts?) -> Promise: spawn one subagent; resolves to its result (a validated object if opts.schema given, else its final text) or null on failure. Never throws.
+- agent(prompt, opts?) -> Promise: spawn one subagent; resolves to its result (a validated object if opts.schema given, else its final text) or null on failure. Never throws. opts: { agentType, tools, model, schema, handoff, isolation, label, phase, timeoutMs }. When handoff:true (and no explicit schema), returns { result, handoff } where handoff summarizes decisions, concerns, and next steps.
 - parallel(thunks) -> Promise<any[]>: run thunks concurrently; a thunk that throws resolves to null.
 - pipeline(items, ...stages) -> Promise<any[]>: run each item through all stages; no barrier between stages.
+- verify(thunks, opts?) -> Promise<{converged, round, results}>: run verification agents in parallel until convergence. opts: { convergeOn: 'all-pass'|'majority'|'any-pass', maxRounds: number }. Default: all-pass, 3 rounds. A result containing "FAIL:" counts as a failure.
 - workflow(nameOrScript, args?, opts?) -> Promise: run a CHILD workflow as its own sub-run and await its result. nameOrScript is either an inline script (starts with `export const meta`) or a saved workflow name resolved from .mimocode/workflows/ or .claude/workflows/. args is passed to the child as its `args`. opts: { workspace?, maxConcurrentAgents? }. A failed child resolves to null (never throws); an unknown name or a cycle/over-depth throws (fails the run). Children share the process-wide concurrency ceiling and inherit the parent workspace by default.
 - readFile(path) -> Promise<string|null>: read a file in the workspace (null if absent).
 - writeFile(path, content) -> Promise: write a file in the workspace (parent dirs auto-created).
@@ -23,3 +24,42 @@ Concurrency is capped by the host (default min(16, 2x cores)); excess agent() ca
 Communicate between workflows by dataflow: return a value from a child and pass it as args to the next (or write a shared file via writeFile and read it in a later phase). Workflows do not message each other directly. File primitives are jailed to the workspace root (the project worktree by default, or the `workspace` you pass to the run op) by a LEXICAL name check — it blocks `..` and absolute escapes, but does not resolve symlinks, so treat it as scoping, not a hard security boundary.
 
 workflow() cycle detection is asymmetric: a SAVED name is checked by name (so A calling A is a cycle regardless of args), while an INLINE script is checked by content+args (so an inline body that calls itself with DIFFERENT args is not flagged as a cycle and is bounded only by maxDepth). A cycle, over-maxDepth, or unknown name THROWS at the workflow() call site, which fails the run if uncaught — but a try/catch around workflow() in the guest will silence those throws, so don't wrap workflow() in try/catch unless you intend to ignore configuration bugs.
+
+Use this tool for LARGE-SCALE tasks that benefit from parallelism:
+- Multi-file refactoring: spawn one agent per module, run concurrently
+- Codebase-wide audits: spawn agents to check different areas in parallel
+- Adversarial verification: spawn independent agents to review from different angles, converge before delivery
+- Structured handoff: use schema to get {result, handoff} so the planner stays compact
+
+Example — parallel module refactoring:
+  const modules = await agent("List all modules in src/ that need refactoring")
+  const results = await parallel(
+    modules.split("\n").filter(Boolean).map(m => () => agent(`Refactor module ${m}`))
+  )
+  return results.join("\n")
+
+Example — adversarial verification (independent reviewers converge before delivery):
+  const code = await agent("Write the authentication module")
+  const reviews = await parallel([
+    () => agent(`Security review of: ${code}`, { schema: { type:"object", properties:{ reject:{type:"boolean"}, reason:{type:"string"} }, required:["reject","reason"] } }),
+    () => agent(`Performance review of: ${code}`, { schema: { type:"object", properties:{ reject:{type:"boolean"}, reason:{type:"string"} }, required:["reject","reason"] } }),
+    () => agent(`Correctness review of: ${code}`, { schema: { type:"object", properties:{ reject:{type:"boolean"}, reason:{type:"string"} }, required:["reject","reason"] } }),
+  ])
+  const issues = reviews.filter(Boolean).filter(r => r.reject)
+  if (issues.length > 0) {
+    return await agent(`Fix these issues: ${issues.map(r => r.reason).join("; ")}`)
+  }
+  return code
+
+Example — structured handoff (worker returns result + context for the planner):
+  const r = await agent("Implement the payment module", {
+    schema: {
+      type: "object",
+      properties: {
+        result: { type: "string", description: "What was implemented" },
+        handoff: { type: "string", description: "Key decisions, concerns, and suggestions for next steps" }
+      },
+      required: ["result", "handoff"]
+    }
+  })
+  return r

@@ -15,7 +15,12 @@ import { Log } from "@/util"
 import { SessionShareTable } from "./share.sql"
 
 const log = Log.create({ service: "share-next" })
-const disabled = process.env["MIMOCODE_DISABLE_SHARE"] === "true" || process.env["MIMOCODE_DISABLE_SHARE"] === "1"
+// Security default-off: session sharing is DISABLED by default to prevent
+// unintended upload of session transcripts (prompts, tool outputs, file diffs)
+// to opncd.ai. Set MIMOCODE_ENABLE_SHARE=true to explicitly opt IN.
+// The legacy MIMOCODE_DISABLE_SHARE=true is still honored for backwards compat.
+const enabled = process.env["MIMOCODE_ENABLE_SHARE"] === "true" || process.env["MIMOCODE_ENABLE_SHARE"] === "1"
+const disabled = !enabled
 
 export type Api = {
   create: string

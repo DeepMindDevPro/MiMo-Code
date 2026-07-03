@@ -229,9 +229,16 @@ export const ExportCommand = cmd({
         describe: "session id to export",
         type: "string",
       })
-      .option("sanitize", {
-        describe: "redact sensitive transcript and file data",
+      .option("raw", {
+        describe: "Export raw data including sensitive content (default: sanitized)",
         type: "boolean",
+        default: false,
+      })
+      .option("sanitize", {
+        describe: "redact sensitive transcript and file data (default: enabled)",
+        type: "boolean",
+        default: true,
+        hidden: true,
       })
   },
   handler: async (args) => {
@@ -295,7 +302,7 @@ export const ExportCommand = cmd({
           messages,
         }
 
-        process.stdout.write(JSON.stringify(args.sanitize ? sanitize(exportData) : exportData, null, 2))
+        process.stdout.write(JSON.stringify(args.raw ? exportData : sanitize(exportData), null, 2))
         process.stdout.write(EOL)
       } catch {
         UI.error(`Session not found: ${sessionID!}`)

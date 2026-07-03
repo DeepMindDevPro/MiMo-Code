@@ -167,6 +167,45 @@ describe("ProviderTransform.maxOutputTokens", () => {
     ).toBe(128_000)
   })
 
+  test("uses explicit limit.output for glm52 models", () => {
+    expect(
+      ProviderTransform.maxOutputTokens({
+        ...baseModel,
+        id: ModelID.make("glm-5.2"),
+        providerID: ProviderID.make("glm52"),
+        limit: { context: 1_000_000, output: 131_072 },
+      }),
+    ).toBe(131_072)
+  })
+
+  test("falls back to 131072 for glm52 when limit.output is 0", () => {
+    expect(
+      ProviderTransform.maxOutputTokens({
+        ...baseModel,
+        id: ModelID.make("glm-5.2"),
+        providerID: ProviderID.make("glm52"),
+        limit: { context: 1_000_000, output: 0 },
+      }),
+    ).toBe(131_072)
+  })
+
+  test("glm52 fallback (131072) differs from mimo fallback (128000)", () => {
+    const glm = ProviderTransform.maxOutputTokens({
+      ...baseModel,
+      id: ModelID.make("glm-5.2"),
+      providerID: ProviderID.make("glm52"),
+      limit: { context: 1_000_000, output: 0 },
+    })
+    const mimo = ProviderTransform.maxOutputTokens({
+      ...baseModel,
+      id: ModelID.make("mimo-auto"),
+      providerID: ProviderID.make("mimo"),
+    })
+    expect(glm).toBe(131_072)
+    expect(mimo).toBe(128_000)
+    expect(glm).not.toBe(mimo)
+  })
+
   test("keeps the default cap for non-mimo models", () => {
     expect(ProviderTransform.maxOutputTokens({ ...baseModel, limit: { context: 1_000_000, output: 64_000 } })).toBe(
       32_000,

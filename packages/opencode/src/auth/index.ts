@@ -56,10 +56,18 @@ export const layer = Layer.effect(
     const decode = Schema.decodeUnknownOption(Info)
 
     const all = Effect.fn("Auth.all")(function* () {
+      if (process.env.MIMOCODE_AUTH_FILE) {
+        try {
+          const content = yield* fsys.readFileString(process.env.MIMOCODE_AUTH_FILE).pipe(
+            Effect.orElseSucceed(() => "{}"),
+          )
+          return JSON.parse(content) as Record<string, Info>
+        } catch {}
+      }
       if (process.env.MIMOCODE_AUTH_CONTENT) {
         try {
-          return JSON.parse(process.env.MIMOCODE_AUTH_CONTENT)
-        } catch (err) {}
+          return JSON.parse(process.env.MIMOCODE_AUTH_CONTENT) as Record<string, Info>
+        } catch {}
       }
 
       const data = (yield* fsys.readJson(file).pipe(Effect.orElseSucceed(() => ({})))) as Record<string, unknown>

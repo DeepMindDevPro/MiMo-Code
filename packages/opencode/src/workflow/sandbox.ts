@@ -49,6 +49,22 @@ globalThis.parallel = (thunks) =>
 globalThis.pipeline = (items, ...stages) =>
   Promise.all(items.map((item, index) =>
     stages.reduce((acc, stage) => acc.then((prev) => stage(prev, item, index)), Promise.resolve(item))));
+globalThis.verify = async function(thunks, opts) {
+  var maxRounds = (opts && opts.maxRounds) || 3;
+  var convergeOn = (opts && opts.convergeOn) || "all-pass";
+  for (var round = 0; round < maxRounds; round++) {
+    var results = await Promise.all(thunks.map(function(t) { return Promise.resolve().then(t) }));
+    var passes = results.filter(function(r) { return r && !String(r).includes("FAIL:") });
+    if (convergeOn === "all-pass" && passes.length === results.length)
+      return { converged: true, round: round, results: results };
+    if (convergeOn === "majority" && passes.length > results.length / 2)
+      return { converged: true, round: round, results: results };
+    if (convergeOn === "any-pass" && passes.length > 0)
+      return { converged: true, round: round, results: results };
+    if (round === maxRounds - 1)
+      return { converged: false, round: round, results: results };
+  }
+};
 // Minimal, deterministic URL for dedup/host-extraction in workflow scripts.
 // The bare QuickJS guest has no Web URL. Covers protocol/hostname/pathname/
 // search/hash — enough for normURL-style dedup — and THROWS on inputs without

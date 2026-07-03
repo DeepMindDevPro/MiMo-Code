@@ -25,6 +25,14 @@ export const layer = Layer.effect(
     const share = Effect.fn("SessionShare.share")(function* (sessionID: SessionID) {
       const conf = yield* cfg.get()
       if (conf.share === "disabled") throw new Error("Sharing is disabled in configuration")
+      const shareEnvEnabled =
+        process.env["MIMOCODE_ENABLE_SHARE"] === "true" || process.env["MIMOCODE_ENABLE_SHARE"] === "1"
+      if (!shareEnvEnabled) {
+        throw new Error(
+          "Session sharing is disabled by default for security. " +
+            "Set MIMOCODE_ENABLE_SHARE=true to explicitly enable uploading sessions to opncd.ai.",
+        )
+      }
       const result = yield* shareNext.create(sessionID)
       yield* Effect.sync(() =>
         SyncEvent.run(Session.Event.Updated, { sessionID, info: { share: { url: result.url } } }),

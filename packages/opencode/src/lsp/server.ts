@@ -1093,19 +1093,54 @@ export const JDTLS: Info = {
   },
   extensions: [".java"],
   async spawn(root) {
-    const java = which("java")
-    if (!java) {
-      log.error("Java 21 or newer is required to run the JDTLS. Please install it first.")
-      return
-    }
-    const javaMajorVersion = await run(["java", "-version"]).then((result) => {
-      const m = /"(\d+)\.\d+\.\d+"/.exec(result.stderr.toString())
+    // Resolve a Java 21+ binary to launch JDTLS, independent of PATH so that
+    // projects targeting an older JDK (e.g. Java 8) keep their own java/mvn.
+    const homeCandidates = [
+      process.env.JDTLS_JAVA_HOME,
+      process.env.JAVA_21_HOME,
+      process.env.JAVA_HOME,
+    ].filter((v): v is string => !!v)
+    const pathJava = which("java")
+    if (pathJava) homeCandidates.push(path.dirname(path.dirname(pathJava)))
+
+    const parseMajor = (stderr: string) => {
+      const m = /"(\d+)\.\d+\.\d+"/.exec(stderr)
       return !m ? undefined : parseInt(m[1])
-    })
-    if (javaMajorVersion == null || javaMajorVersion < 21) {
-      log.error("JDTLS requires at least Java 21.")
+    }
+
+    let java: string | undefined
+    let java21Home: string | undefined
+    for (const home of homeCandidates) {
+      const candidate = path.join(home, "bin", "java")
+      if (!(await pathExists(candidate))) continue
+      const result = await run([candidate, "-version"])
+      const major = parseMajor(result.stderr.toString())
+      if (major != null && major >= 21) {
+        java = candidate
+        java21Home = home
+        break
+      }
+    }
+    // macOS fallback: ask the system JDK tracker for a 21+ install.
+    if (!java && process.platform === "darwin") {
+      const result = await run(["/usr/libexec/java_home", "-v", "21"])
+      const home = result.stdout.toString().trim()
+      if (home && (await pathExists(path.join(home, "bin", "java")))) {
+        const vResult = await run([path.join(home, "bin", "java"), "-version"])
+        const major = parseMajor(vResult.stderr.toString())
+        if (major != null && major >= 21) {
+          java = path.join(home, "bin", "java")
+          java21Home = home
+        }
+      }
+    }
+    if (!java) {
+      log.error(
+        "Java 21 or newer is required to run JDTLS. Set JDTLS_JAVA_HOME / JAVA_21_HOME, install Java 21, or add it to PATH.",
+      )
       return
     }
+
     const distPath = path.join(Global.Path.bin, "jdtls")
     const launcherDir = path.join(distPath, "plugins")
     const installed = await pathExists(launcherDir)
@@ -1160,6 +1195,23 @@ export const JDTLS: Info = {
       })(),
     )
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-jdtls-data"))
+    // Register known JDK runtimes so JDTLS compiles/analyzes project code with
+    // the project's target JDK (e.g. Java 8) instead of the launcher's Java 21.
+    // JDTLS matches the runtime name against the source level declared in pom.xml.
+    const runtimes = (
+      await Promise.all(
+        [
+          { name: "JavaSE-1.8", home: process.env.JAVA_8_HOME },
+          { name: "JavaSE-21", home: java21Home },
+        ]
+          .filter((item): item is { name: string; home: string } => !!item.home && path.isAbsolute(item.home))
+          .map(async (item) => {
+            const exists = await pathExists(path.join(item.home, "bin", "java"))
+            return exists ? { name: item.name, path: item.home } : undefined
+          }),
+      )
+    ).filter((item): item is { name: string; path: string } => !!item)
+
     return {
       process: spawn(
         java,
@@ -1182,6 +1234,16 @@ export const JDTLS: Info = {
           cwd: root,
         },
       ),
+      initialization:
+        runtimes.length > 0
+          ? {
+              settings: {
+                java: {
+                  configuration: { runtimes },
+                },
+              },
+            }
+          : undefined,
     }
   },
 }

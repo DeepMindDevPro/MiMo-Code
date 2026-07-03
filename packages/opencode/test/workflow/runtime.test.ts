@@ -1076,3 +1076,206 @@ describe("WorkflowRuntime persists agentTimeoutMs across resume (TUI-style)", ()
     ),
   )
 })
+
+describe("WorkflowRuntime config maxConcurrentAgents", () => {
+  it.live("config maxConcurrentAgents:1 serializes 2 hung agents (~2x timeout vs 1x)", () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const runtime = yield* WorkflowRuntime.Service
+        const session = yield* Session.Service
+        const parent = yield* session.create({
+          title: "wf config-concurrency-serial",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        yield* llm.hang
+        yield* llm.hang
+        const script = [
+          `export const meta = { name: "t", description: "d" }`,
+          `const r = await parallel([() => agent("a"), () => agent("b")])`,
+          `return r.map((x) => (x === null || x === undefined) ? "null" : "ok")`,
+        ].join("\n")
+        const start = Date.now()
+        const { runID } = yield* runtime.start({
+          script,
+          sessionID: parent.id,
+          parentActorID: "main",
+          model: ref,
+          agentTimeoutMs: 400,
+          scriptDeadlineMs: 30000,
+        })
+        const outcome = yield* runtime.wait({ runID })
+        const elapsed = Date.now() - start
+        expect(outcome.status).toBe("completed")
+        const results = (outcome as { result: string[] }).result
+        expect(results).toEqual(["null", "null"])
+        expect(elapsed).toBeGreaterThan(700)
+      }),
+      {
+        git: true,
+        config: (url: string) => ({ ...providerCfg(url), workflow: { maxConcurrentAgents: 1 } }),
+      },
+    ),
+    15000,
+  )
+
+  it.live("config maxConcurrentAgents:64 allows parallel execution (2 hung agents, ~1x timeout)", () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const runtime = yield* WorkflowRuntime.Service
+        const session = yield* Session.Service
+        const parent = yield* session.create({
+          title: "wf config-concurrency-parallel",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        yield* llm.hang
+        yield* llm.hang
+        const script = [
+          `export const meta = { name: "t", description: "d" }`,
+          `const r = await parallel([() => agent("a"), () => agent("b")])`,
+          `return r.map((x) => (x === null || x === undefined) ? "null" : "ok")`,
+        ].join("\n")
+        const start = Date.now()
+        const { runID } = yield* runtime.start({
+          script,
+          sessionID: parent.id,
+          parentActorID: "main",
+          model: ref,
+          agentTimeoutMs: 400,
+          scriptDeadlineMs: 30000,
+        })
+        const outcome = yield* runtime.wait({ runID })
+        const elapsed = Date.now() - start
+        expect(outcome.status).toBe("completed")
+        const results = (outcome as { result: string[] }).result
+        expect(results).toEqual(["null", "null"])
+        expect(elapsed).toBeLessThan(700)
+      }),
+      {
+        git: true,
+        config: (url: string) => ({ ...providerCfg(url), workflow: { maxConcurrentAgents: 64 } }),
+      },
+    ),
+    15000,
+  )
+})
+
+describe("WorkflowRuntime handoff (handoff:true injects HANDOFF_SCHEMA)", () => {
+  it.live("agent({ handoff: true }) returns { result, handoff } from StructuredOutput", () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const runtime = yield* WorkflowRuntime.Service
+        const session = yield* Session.Service
+        const parent = yield* session.create({
+          title: "wf handoff",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        yield* llm.push(
+          reply().tool("StructuredOutput", {
+            result: "Implemented payment module with Stripe",
+            handoff: "Used stripe API v2024. Concern: webhook retry. Next: add idempotency keys.",
+          }),
+        )
+        const script = [
+          `export const meta = { name: "t", description: "d" }`,
+          `const r = await agent("implement payment", { handoff: true })`,
+          `return r`,
+        ].join("\n")
+        const { runID } = yield* runtime.start({ script, sessionID: parent.id, parentActorID: "main", model: ref })
+        const outcome = yield* runtime.wait({ runID })
+        expect(outcome.status).toBe("completed")
+        const result = (outcome as { result: { result: string; handoff: string } }).result
+        expect(result).toEqual({
+          result: "Implemented payment module with Stripe",
+          handoff: "Used stripe API v2024. Concern: webhook retry. Next: add idempotency keys.",
+        })
+      }),
+      { git: true, config: providerCfg },
+    ),
+  )
+
+  it.live("handoff:true with explicit schema keeps the explicit schema", () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const runtime = yield* WorkflowRuntime.Service
+        const session = yield* Session.Service
+        const parent = yield* session.create({
+          title: "wf handoff-schema-override",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        const customSchema = {
+          type: "object",
+          additionalProperties: false,
+          properties: { code: { type: "string" } },
+          required: ["code"],
+        }
+        yield* llm.push(reply().tool("StructuredOutput", { code: "console.log('hi')" }))
+        const script = [
+          `export const meta = { name: "t", description: "d" }`,
+          `const r = await agent("write code", { handoff: true, schema: ${JSON.stringify(customSchema)} })`,
+          `return r`,
+        ].join("\n")
+        const { runID } = yield* runtime.start({ script, sessionID: parent.id, parentActorID: "main", model: ref })
+        const outcome = yield* runtime.wait({ runID })
+        expect(outcome.status).toBe("completed")
+        const result = (outcome as { result: { code: string } }).result
+        expect(result).toEqual({ code: "console.log('hi')" })
+      }),
+      { git: true, config: providerCfg },
+    ),
+  )
+
+  it.live("handoff:false returns plain text (no schema injection)", () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const runtime = yield* WorkflowRuntime.Service
+        const session = yield* Session.Service
+        const parent = yield* session.create({
+          title: "wf no-handoff",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        yield* llm.text("plain text result")
+        const script = [
+          `export const meta = { name: "t", description: "d" }`,
+          `const r = await agent("do work", { handoff: false })`,
+          `return r`,
+        ].join("\n")
+        const { runID } = yield* runtime.start({ script, sessionID: parent.id, parentActorID: "main", model: ref })
+        const outcome = yield* runtime.wait({ runID })
+        expect(outcome.status).toBe("completed")
+        expect((outcome as { result: string }).result).toBe("plain text result")
+      }),
+      { git: true, config: providerCfg },
+    ),
+  )
+
+  it.live("multiple handoff agents in parallel each return { result, handoff }", () =>
+    provideTmpdirServer(
+      Effect.fnUntraced(function* ({ llm }) {
+        const runtime = yield* WorkflowRuntime.Service
+        const session = yield* Session.Service
+        const parent = yield* session.create({
+          title: "wf parallel-handoff",
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        })
+        yield* llm.push(reply().tool("StructuredOutput", { result: "module-a", handoff: "concerns-a" }))
+        yield* llm.push(reply().tool("StructuredOutput", { result: "module-b", handoff: "concerns-b" }))
+        const script = [
+          `export const meta = { name: "t", description: "d" }`,
+          `const results = await parallel([`,
+          `  () => agent("build module a", { handoff: true }),`,
+          `  () => agent("build module b", { handoff: true }),`,
+          `])`,
+          `return results`,
+        ].join("\n")
+        const { runID } = yield* runtime.start({ script, sessionID: parent.id, parentActorID: "main", model: ref })
+        const outcome = yield* runtime.wait({ runID })
+        expect(outcome.status).toBe("completed")
+        const results = (outcome as { result: Array<{ result: string; handoff: string }> }).result
+        expect(results).toHaveLength(2)
+        expect(results[0]).toEqual({ result: "module-a", handoff: "concerns-a" })
+        expect(results[1]).toEqual({ result: "module-b", handoff: "concerns-b" })
+      }),
+      { git: true, config: providerCfg },
+    ),
+  )
+})

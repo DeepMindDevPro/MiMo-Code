@@ -28,9 +28,15 @@ target
 opencode-dev
 UPCOMING_CHANGELOG.md
 logs/
+
+# GLM-5.2 test scripts (contain API key references)
+test_glm52*.mjs
+scripts/test_glm52*.py
+.env.glm52
 *.bun-build
 tsconfig.tsbuildinfo
 .dev-home/
+packages/opencode/test/workflow/e2e-llm-autonomy.test.ts
 
 # Local agent harness state
 .claude/
@@ -45,3 +51,12 @@ experiment/last-outcome.json
 
 /mimoapi/
 /packages/opencode/src/ext
+
+# Local analysis docs & scripts (not for upstream)
+.joycode/
+/*.md
+/*.sh
+scripts/
+docs/
+packages/opencode/1
+packages/opencode/test/lsp/logging-verify.test.ts

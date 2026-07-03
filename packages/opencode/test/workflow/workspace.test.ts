@@ -4,21 +4,21 @@ import { tmpdir } from "os"
 import { mkdtempSync } from "fs"
 
 describe("resolveInWorkspace", () => {
-  test("resolves a relative path inside the root", () => {
-    expect(resolveInWorkspace("/ws", "a/b.txt")).toBe("/ws/a/b.txt")
+  test("resolves a relative path inside the root", async () => {
+    expect(await resolveInWorkspace("/ws", "a/b.txt")).toBe("/ws/a/b.txt")
   })
 
-  test("rejects a parent-traversal escape", () => {
-    expect(() => resolveInWorkspace("/ws", "../escape")).toThrow(/workspace/)
+  test("rejects a parent-traversal escape", async () => {
+    await expect(resolveInWorkspace("/ws", "../escape")).rejects.toThrow(/workspace/)
   })
 
-  test("rejects an absolute path that escapes the root", () => {
-    expect(() => resolveInWorkspace("/ws", "/etc/passwd")).toThrow(/workspace/)
+  test("rejects an absolute path that escapes the root", async () => {
+    await expect(resolveInWorkspace("/ws", "/etc/passwd")).rejects.toThrow(/workspace/)
   })
 
-  test("allows the root itself and nested dirs", () => {
-    expect(resolveInWorkspace("/ws", ".")).toBe("/ws")
-    expect(resolveInWorkspace("/ws", "deep/nested/x")).toBe("/ws/deep/nested/x")
+  test("allows the root itself and nested dirs", async () => {
+    expect(await resolveInWorkspace("/ws", ".")).toBe("/ws")
+    expect(await resolveInWorkspace("/ws", "deep/nested/x")).toBe("/ws/deep/nested/x")
   })
 })
 

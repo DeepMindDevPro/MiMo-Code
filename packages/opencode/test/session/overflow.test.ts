@@ -3,6 +3,7 @@ import { isOverflow, pressureLevel, usable } from "../../src/session/overflow"
 import { Token } from "../../src/util"
 import { Session as SessionNs } from "../../src/session"
 import type { Provider } from "../../src/provider"
+import { ModelID, ProviderID } from "../../src/provider/schema"
 import { Instance } from "../../src/project/instance"
 
 function mockCfg(opts?: { reserved?: number; auto?: boolean }) {
@@ -572,5 +573,48 @@ describe("usable", () => {
     const model = createModel({ context: 200_000, output: 32_000 })
     const cfg = mockCfg({ reserved: 5_000 })
     expect(usable({ cfg, model })).toBe(175_000)
+  })
+
+  test("GLM-5.2 1M shared window: usable = 1M - 131072 - 20000", () => {
+    // GLM-5.2 shared context design: input+output share 1M window.
+    // maxOutputTokens(glm52) = 131072 (official hard cap, > LARGE_OUTPUT_THRESHOLD 50K)
+    //   → outputReserve = full 131072 (not capped at 20K)
+    // reserved = min(20K, 131072) = 20K
+    // input is undefined → use context branch
+    // usable = 1,000,000 - 131,072 - 20,000 = 848,928
+    const model: Provider.Model = {
+      ...createModel({ context: 1_000_000, output: 131_072 }),
+      id: ModelID.make("glm-5.2"),
+      providerID: ProviderID.make("glm52"),
+    }
+    const cfg = mockCfg()
+    expect(usable({ cfg, model })).toBe(848_928)
+  })
+
+  test("GLM-5.2 fallback (limit.output=0) still reserves 131072 for output", () => {
+    // When models.dev data is missing, maxOutputTokens falls back to 131_072.
+    // usable must still subtract the full 131072 reserve, not 20K.
+    const model: Provider.Model = {
+      ...createModel({ context: 1_000_000, output: 0 }),
+      id: ModelID.make("glm-5.2"),
+      providerID: ProviderID.make("glm52"),
+    }
+    const cfg = mockCfg()
+    expect(usable({ cfg, model })).toBe(848_928) // same as explicit 131072
+  })
+
+  test("GLM-5.2 isOverflow triggers at 848928 input tokens (no headroom bug)", () => {
+    // Regression: ensure compaction triggers right at the usable boundary,
+    // so the next API call always has room for output (no API 400).
+    const model: Provider.Model = {
+      ...createModel({ context: 1_000_000, output: 131_072 }),
+      id: ModelID.make("glm-5.2"),
+      providerID: ProviderID.make("glm52"),
+    }
+    const cfg = mockCfg()
+    const at = { input: 848_928, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } as any
+    expect(isOverflow({ cfg, tokens: at, model })).toBe(true)
+    const below = { input: 848_927, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } as any
+    expect(isOverflow({ cfg, tokens: below, model })).toBe(false)
   })
 })

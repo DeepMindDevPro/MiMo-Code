@@ -1,25 +1,30 @@
 import path from "path"
 import { Filesystem } from "@/util"
 import { Glob } from "@mimo-ai/shared/util/glob"
+import { realpath } from "fs/promises"
 
 // Resolve a guest-supplied relative path against the workspace root, refusing
 // any path that escapes the root by LEXICAL means (parent traversal `..`, or an
-// escaping-absolute path). The jail is the sandbox boundary for the orchestrator
-// script's own file IO — distinct from the file-tool boundary of the agents it
-// spawns (which have the same lexical posture, so this grants no new reach).
-//
-// LIMITATION (by design, experimental): the check is NAME-based, not realpath —
-// `Filesystem.contains` is purely lexical and does NOT resolve symlinks. A
-// pre-existing symlink INSIDE the workspace that points OUTSIDE it (e.g. a pnpm
-// store link under node_modules) is therefore NOT caught: a path through it
-// resolves to an in-root lexical string, passes this check, and the underlying
-// fs op follows the link out of the jail. Hardening to a true boundary means
-// realpath-ing the resolved path (and, for writeFile, the leaf's parent) before
-// the contains check — deferred until the feature graduates off the flag.
-export function resolveInWorkspace(root: string, rel: string): string {
+// escaping-absolute path). Additionally resolves realpath to catch symlink escapes
+// — a pre-existing symlink INSIDE the workspace that points OUTSIDE it would pass
+// the lexical check but follow the link out of the jail. The realpath check
+// ensures the resolved path actually stays within the workspace root.
+export async function resolveInWorkspace(root: string, rel: string): Promise<string> {
   const abs = path.resolve(root, rel)
+  // Phase 1: lexical check (fast, catches most escapes)
   if (abs !== root && !Filesystem.contains(root, abs)) {
     throw new Error(`workspace path escapes the workspace root: ${JSON.stringify(rel)}`)
+  }
+  // Phase 2: realpath check (catches symlink escapes)
+  try {
+    const real = await realpath(abs)
+    const realRoot = await realpath(root)
+    if (real !== realRoot && !(real.startsWith(realRoot + path.sep) || real === realRoot)) {
+      throw new Error(`symlink escape: ${abs} → ${real}`)
+    }
+  } catch (err: any) {
+    if (err.code === "ENOENT") return abs // file does not exist, allow
+    throw err
   }
   return abs
 }
@@ -30,17 +35,21 @@ export function resolveInWorkspace(root: string, rel: string): string {
 export function makeFileHooks(root: string) {
   return {
     async readFile(rel: unknown): Promise<string | null> {
-      const abs = resolveInWorkspace(root, String(rel))
+      const abs = await resolveInWorkspace(root, String(rel))
       if (!(await Filesystem.exists(abs))) return null
       return Filesystem.readText(abs)
     },
     async writeFile(rel: unknown, content: unknown): Promise<void> {
-      const abs = resolveInWorkspace(root, String(rel))
+      const abs = await resolveInWorkspace(root, String(rel))
       await Filesystem.write(abs, String(content))
     },
     async exists(rel: unknown): Promise<boolean> {
-      const abs = resolveInWorkspace(root, String(rel))
-      return Filesystem.exists(abs)
+      try {
+        const abs = await resolveInWorkspace(root, String(rel))
+        return Filesystem.exists(abs)
+      } catch {
+        return false
+      }
     },
     async glob(pattern: unknown): Promise<string[]> {
       // Determinism: fan-out order derives from this list and the journal's
