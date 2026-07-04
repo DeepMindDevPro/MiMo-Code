@@ -3,10 +3,12 @@ node_modules
 .worktrees
 .sst
 .env
+.env.*
+!.env.example
+!.env.*.example
 .idea
 .vscode
 .codex
-*~
 playground
 tmp
 dist
@@ -27,25 +29,36 @@ target
 # Local dev files
 opencode-dev
 UPCOMING_CHANGELOG.md
-logs/
 
 # GLM-5.2 test scripts (contain API key references)
 test_glm52*.mjs
 scripts/test_glm52*.py
 .env.glm52
 *.bun-build
-tsconfig.tsbuildinfo
+*.tsbuildinfo
 .dev-home/
 packages/opencode/test/workflow/e2e-llm-autonomy.test.ts
+
+# Logs
+*.log
+logs/
+
+# OS artifacts
+Thumbs.db
+
+# Editor artifacts
+*~
+*.swp
+*.swo
 
 # Local agent harness state
 .claude/
 *.pid
 .mimo-worktrees
 .mimocode/
+.husky/pre-commit
 
 # experiment run artifacts (regenerated per run, not source)
-experiment/*.log
 experiment/last-outcome.json
 /experiment
 

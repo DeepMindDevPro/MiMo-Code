@@ -9,6 +9,12 @@ describe("tokenizeForNgram", () => {
   test("normalizes whitespace and case", () => {
     expect(tokenizeForNgram("  Hello   WORLD  ")).toEqual(["hello", "world"])
   })
+
+  test("strips structural drawing characters but keeps words", () => {
+    expect(tokenizeForNgram("│ a ├─ b └─ c │")).toEqual(["a", "b", "c"])
+    expect(tokenizeForNgram("════ ║║║ ───")).toEqual([])
+    expect(tokenizeForNgram("• item one • item two")).toEqual(["item", "one", "item", "two"])
+  })
 })
 
 describe("detectRepeatedNgram", () => {
@@ -26,6 +32,17 @@ describe("detectRepeatedNgram", () => {
     const gram = ["one", "two", "three", "four", "five", "six"]
     const tokens = [...gram, ...gram]
     expect(detectRepeatedNgram(tokens, 6, 3)).toBe(false)
+  })
+
+  test("returns false when threshold is below 2", () => {
+    const gram = ["one", "two", "three", "four", "five", "six"]
+    expect(detectRepeatedNgram([...gram, ...gram], 6, 1)).toBe(false)
+    expect(detectRepeatedNgram([...gram, ...gram], 6, 0)).toBe(false)
+  })
+
+  test("detects overlap: same n-gram at different offsets", () => {
+    const tokens = ["x", "a", "b", "c", "a", "b", "c", "y"]
+    expect(detectRepeatedNgram(tokens, 3, 2)).toBe(true)
   })
 })
 
@@ -58,5 +75,22 @@ describe("TextNgramMonitor", () => {
     expect(monitor.append(repeated)).toBe(false)
     expect(monitor.append(repeated)).toBe(false)
     expect(monitor.append(repeated)).toBe(true)
+  })
+
+  test("empty and whitespace-only appends are no-ops", () => {
+    const monitor = new TextNgramMonitor(3, 2, 500)
+    expect(monitor.append("")).toBe(false)
+    expect(monitor.append("   \n\t  ")).toBe(false)
+    const chunk = "alpha beta gamma "
+    expect(monitor.append(chunk)).toBe(false)
+    expect(monitor.append(chunk)).toBe(true)
+  })
+
+  test("reasoning and text deltas share one window", () => {
+    const monitor = new TextNgramMonitor(3, 3, 500)
+    const phrase = "consider this carefully "
+    monitor.append(phrase)
+    monitor.append(phrase)
+    expect(monitor.append(phrase)).toBe(true)
   })
 })

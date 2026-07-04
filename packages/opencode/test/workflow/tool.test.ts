@@ -472,6 +472,117 @@ describe("WorkflowTool run", () => {
       { git: true, config: providerCfg },
     ),
   )
+
+  it.live(
+    "large return value spills to file and output points to it",
+    () =>
+      provideTmpdirServer(
+        Effect.fnUntraced(function* ({ llm }) {
+          const def = yield* Tool.init(yield* WorkflowTool)
+          const session = yield* Session.Service
+          const parent = yield* session.create({
+            title: "wf spill",
+            permission: [{ permission: "*", pattern: "*", action: "allow" }],
+          })
+          yield* llm.text("done")
+          const big = "x".repeat(10000)
+          const script = [
+            `export const meta = { name: "spill", description: "d" }`,
+            `return ${JSON.stringify(big)}`,
+          ].join("\n")
+          const ctx = {
+            sessionID: parent.id,
+            messageID: "msg_test",
+            agent: "main",
+            abort: new AbortController().signal,
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          }
+          const res = yield* def.execute({ operation: "run", script }, ctx as any)
+          expect(res.output).toContain("truncated")
+          expect(res.output).toContain("bytes total")
+          expect(res.output).toContain("spilled to:")
+          const match = res.output.match(/spilled to:\s*(\S+)/)
+          expect(match).not.toBeNull()
+          const spillFilePath = match![1]
+          const content = yield* Effect.promise(() => Bun.file(spillFilePath).text())
+          expect(content).toBe(JSON.stringify(big))
+        }),
+        { git: true, config: providerCfg },
+      ),
+    30000,
+  )
+
+  it.live(
+    "agent with retry param succeeds on first attempt (no retry needed)",
+    () =>
+      provideTmpdirServer(
+        Effect.fnUntraced(function* ({ llm }) {
+          const def = yield* Tool.init(yield* WorkflowTool)
+          const session = yield* Session.Service
+          const parent = yield* session.create({
+            title: "wf retry",
+            permission: [{ permission: "*", pattern: "*", action: "allow" }],
+          })
+          yield* llm.text("done")
+          // retry param is accepted; agent succeeds → no retry → normal result.
+          const script = [
+            `export const meta = { name: "retry", description: "d" }`,
+            `const r = await agent("hello", { retry: { maxAttempts: 3, backoffMs: 100 } })`,
+            `return r ?? "null"`,
+          ].join("\n")
+          const ctx = {
+            sessionID: parent.id,
+            messageID: "msg_test",
+            agent: "main",
+            abort: new AbortController().signal,
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          }
+          const res = yield* def.execute({ operation: "run", script }, ctx as any)
+          expect(res.output).toContain("run_id")
+          expect(res.metadata.runID).toBeDefined()
+        }),
+        { git: true, config: providerCfg },
+      ),
+    30000,
+  )
+
+  it.live(
+    "agent with timeoutEscalation param accepted (schema validation)",
+    () =>
+      provideTmpdirServer(
+        Effect.fnUntraced(function* ({ llm }) {
+          const def = yield* Tool.init(yield* WorkflowTool)
+          const session = yield* Session.Service
+          const parent = yield* session.create({
+            title: "wf escalation",
+            permission: [{ permission: "*", pattern: "*", action: "allow" }],
+          })
+          yield* llm.text("done")
+          const script = [
+            `export const meta = { name: "esc", description: "d" }`,
+            `const r = await agent("hi", { timeoutMs: 30000, retry: { maxAttempts: 3, backoffMs: 100, timeoutEscalation: 1.5, on: ["timeout", "actor-error"] } })`,
+            `return r ?? "null"`,
+          ].join("\n")
+          const ctx = {
+            sessionID: parent.id,
+            messageID: "msg_test",
+            agent: "main",
+            abort: new AbortController().signal,
+            messages: [],
+            metadata: () => Effect.void,
+            ask: () => Effect.void,
+          }
+          const res = yield* def.execute({ operation: "run", script }, ctx as any)
+          expect(res.output).toContain("run_id")
+        }),
+        { git: true, config: providerCfg },
+      ),
+    30000,
+  )
 })
 
 describe("WorkflowTool parameters schema", () => {

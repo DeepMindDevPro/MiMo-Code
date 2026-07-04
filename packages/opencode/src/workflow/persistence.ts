@@ -51,6 +51,7 @@ export function journalKey(
 
 export type JournalEvent =
   | { t: "agent"; key: string; result: unknown; pass: number }
+  | { t: "agent_failed"; key: string; reason: string; attempt: number; pass: number }
   | { t: "log"; msg: string; pass: number }
   | { t: "phase"; title: string; pass: number }
 

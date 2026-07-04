@@ -108,7 +108,7 @@ export function fromClaude(name: string, input: unknown): { config: Info } | { w
     return { warning: `skipped Claude Code MCP server "${name}"; args must contain only strings.` }
   }
 
-  const enabled = input.disabled === true ? false : input.enabled === false ? false : true
+  const enabled = input.disabled === true ? false : input.enabled === false ? false : input.enabled === true ? true : undefined
   const environment = stringRecord(input.environment) ?? stringRecord(input.env)
   const timeout = typeof input.timeout === "number" ? input.timeout : undefined
   const type = typeof input.type === "string" ? input.type : undefined

@@ -204,7 +204,6 @@ test("loads Claude Code MCP servers from home and project config", async () => {
         environment: {
           DEBUG: "1",
         },
-        enabled: true,
       })
       expect(config.mcp?.project).toEqual({
         type: "remote",
@@ -250,7 +249,6 @@ test("skips unsupported Claude Code MCP servers", async () => {
       expect(config.mcp?.good).toEqual({
         type: "remote",
         url: "https://good.example.com/mcp",
-        enabled: true,
       })
       expect(config.mcp?.legacy).toBeUndefined()
       expect(config.mcp?.badArgs).toBeUndefined()

@@ -2,11 +2,12 @@ import os from "os"
 import path from "path"
 import { pathToFileURL } from "url"
 import z from "zod"
-import { Effect, Layer, Context } from "effect"
+import { Effect, Layer, Context, Stream } from "effect"
 import { NamedError } from "@mimo-ai/shared/util/error"
 import type { Agent } from "@/agent/agent"
 import { Bus } from "@/bus"
 import { InstanceState } from "@/effect"
+import { FileWatcher } from "@/file/watcher"
 import { Flag } from "@/flag/flag"
 import { Global } from "@/global"
 import { Permission } from "@/permission"
@@ -241,7 +242,7 @@ const discoverSkills = Effect.fnUntraced(function* (
 
 const loadSkills = Effect.fnUntraced(function* (state: State, discovered: DiscoveryState, bus: Bus.Interface) {
   yield* Effect.forEach(discovered.matches, (match) => add(state, match, bus), {
-    concurrency: "unbounded",
+    concurrency: 1,
     discard: true,
   })
 
@@ -262,13 +263,28 @@ export const layer = Layer.effect(
         return yield* discoverSkills(config, discovery, fsys, ctx.directory, ctx.worktree)
       }),
     )
+    const externalReload = { fn: (): Effect.Effect<void, never, never> => Effect.void }
+
     const state = yield* InstanceState.make(
       Effect.fn("Skill.state")(function* (ctx) {
         const s: State = { skills: {}, dirs: new Set() }
         yield* loadSkills(s, yield* InstanceState.get(discovered), bus)
+
+        yield* bus.subscribe(FileWatcher.Event.Updated).pipe(
+          Stream.filter((evt) => evt.properties.file.endsWith("SKILL.md")),
+          Stream.runForEach(() => externalReload.fn()),
+          Effect.forkScoped,
+        )
+
         return s
       }),
     )
+    externalReload.fn = () =>
+      Effect.gen(function* () {
+        log.info("skill file changed externally, reloading")
+        yield* InstanceState.invalidate(discovered)
+        yield* InstanceState.invalidate(state)
+      })
 
     const get = Effect.fn("Skill.get")(function* (name: string) {
       const s = yield* InstanceState.get(state)

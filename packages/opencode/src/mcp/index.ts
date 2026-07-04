@@ -24,7 +24,9 @@ import { McpAuth } from "./auth"
 import { BusEvent } from "../bus/bus-event"
 import { Bus } from "@/bus"
 import { TuiEvent } from "@/cli/cmd/tui/event"
+import { FileWatcher } from "@/file/watcher"
 import open from "open"
+import path from "path"
 import { Effect, Exit, Layer, Option, Context, Stream } from "effect"
 import { EffectBridge } from "@/effect"
 import { InstanceState } from "@/effect"
@@ -136,6 +138,12 @@ function isMcpConfigured(entry: McpEntry): entry is ConfigMCP.Info {
 }
 
 const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, "_")
+
+const CONFIG_FILE_BASENAMES = new Set(["config.json", "mimocode.json", "mimocode.jsonc", ".claude.json"])
+
+function isConfigFile(filePath: string): boolean {
+  return CONFIG_FILE_BASENAMES.has(path.basename(filePath))
+}
 
 // Minimal env vars needed for a child process to find its binary and have a
 // working home dir. Everything else must be explicitly declared in the MCP
@@ -533,7 +541,23 @@ export const layer = Layer.effect(
         s.defs[name] = listed
         await bridge.promise(bus.publish(ToolsChanged, { server: name }).pipe(Effect.ignore))
       })
+
+      const transport = client.transport
+      if (transport instanceof StdioClientTransport) {
+        transport.onclose = () => {
+          if (s.clients[name] !== client) return
+          if (s.status[name]?.status !== "connected") return
+          log.warn("mcp transport closed unexpectedly", { name })
+          s.status[name] = { status: "failed", error: "transport closed" }
+        }
+        transport.onerror = (error: Error) => {
+          if (s.clients[name] !== client) return
+          log.error("mcp transport error", { name, error: error.message })
+        }
+      }
     }
+
+    const externalReload = { fn: (): Effect.Effect<void, never, never> => Effect.void }
 
     const state = yield* InstanceState.make<State>(
       Effect.fn("MCP.state")(function* () {
@@ -557,6 +581,12 @@ export const layer = Layer.effect(
 
               if (mcp.enabled === false) {
                 s.status[key] = { status: "disabled" }
+                return
+              }
+
+              const origin = cfg.mcp_origins?.[key]
+              if (origin?.type === "claude" && mcp.enabled !== true) {
+                s.status[key] = { status: "pending" }
                 return
               }
 
@@ -596,9 +626,21 @@ export const layer = Layer.effect(
           }),
         )
 
+        yield* bus.subscribe(FileWatcher.Event.Updated).pipe(
+          Stream.filter((evt) => isConfigFile(evt.properties.file)),
+          Stream.runForEach(() => externalReload.fn()),
+          Effect.forkScoped,
+        )
+
         return s
       }),
     )
+    externalReload.fn = () =>
+      Effect.gen(function* () {
+        log.info("config file changed, refreshing MCP state")
+        yield* cfgSvc.refresh()
+        yield* InstanceState.invalidate(state)
+      })
 
     function closeClient(s: State, name: string) {
       const client = s.clients[name]
@@ -707,7 +749,12 @@ export const layer = Layer.effect(
             const timeout = entry?.timeout ?? defaultTimeout
             const permissionRuleset = Permission.fromConfig(cfg.permission ?? {})
             for (const mcpTool of listed) {
-              result[sanitize(clientName) + "_" + sanitize(mcpTool.name)] = convertMcpTool(
+              const sanitizedClient = sanitize(clientName)
+              const sanitizedToolName = sanitize(mcpTool.name)
+              const fullName = sanitizedToolName.startsWith(sanitizedClient + "_")
+                ? sanitizedToolName
+                : `${sanitizedClient}_${sanitizedToolName}`
+              result[fullName] = convertMcpTool(
                 mcpTool,
                 client,
                 clientName,

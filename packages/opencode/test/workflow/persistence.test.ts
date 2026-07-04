@@ -162,6 +162,66 @@ describe("WorkflowPersistence", () => {
     ),
   )
 
+  it.live("loadJournal skips agent_failed events (diagnostic-only, no cache hit)", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const runID = Identifier.descending("workflow")
+          // Two failed attempts then a successful one — same key.
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent_failed", key: "h:0", reason: "timeout", attempt: 0, pass: 1 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent_failed", key: "h:0", reason: "timeout", attempt: 1, pass: 1 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent", key: "h:0", result: { ok: true }, pass: 1 })
+          const loaded = yield* WorkflowPersistence.loadJournal(runID)
+          // agent_failed events must NOT populate results — only the agent event does.
+          expect(loaded.results.size).toBe(1)
+          expect(loaded.results.get("h:0")).toEqual({ ok: true })
+          expect(loaded.pass).toBe(2)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live("loadJournal with only agent_failed events → empty results (resume re-runs)", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const runID = Identifier.descending("workflow")
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent_failed", key: "h:0", reason: "timeout", attempt: 0, pass: 1 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent_failed", key: "h:0", reason: "timeout", attempt: 1, pass: 1 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent_failed", key: "h:0", reason: "timeout", attempt: 2, pass: 1 })
+          const loaded = yield* WorkflowPersistence.loadJournal(runID)
+          expect(loaded.results.size).toBe(0)
+        }),
+      { git: true },
+    ),
+  )
+
+  it.live("agent_failed coexists with phase/log events; pass calculation unaffected", () =>
+    provideTmpdirInstance(
+      () =>
+        Effect.gen(function* () {
+          const runID = Identifier.descending("workflow")
+          // Mix all 4 event types across 2 passes:
+          // pass 1: phase + agent_failed + agent(success) + log
+          // pass 2: agent_failed + agent(success)
+          yield* WorkflowPersistence.appendJournal(runID, { t: "phase", title: "P1", pass: 1 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent_failed", key: "k:0", reason: "timeout", attempt: 0, pass: 1 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent", key: "k:0", result: "ok1", pass: 1 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "log", msg: "done1", pass: 1 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent_failed", key: "k:1", reason: "actor-error", attempt: 0, pass: 2 })
+          yield* WorkflowPersistence.appendJournal(runID, { t: "agent", key: "k:1", result: "ok2", pass: 2 })
+          const loaded = yield* WorkflowPersistence.loadJournal(runID)
+          // Only agent events populate results.
+          expect(loaded.results.size).toBe(2)
+          expect(loaded.results.get("k:0")).toBe("ok1")
+          expect(loaded.results.get("k:1")).toBe("ok2")
+          // maxPass = 2 (from pass 2 events) → next pass = 3.
+          expect(loaded.pass).toBe(3)
+        }),
+      { git: true },
+    ),
+  )
+
   it.live("list with no sessionID returns all; newest-first by time_created", () =>
     provideTmpdirInstance(
       () =>

@@ -1,4 +1,5 @@
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
+import path from "node:path"
 import os from "node:os"
 import { createHash } from "node:crypto"
 import { spawnRef } from "@/actor/spawn-ref"
@@ -21,7 +22,7 @@ import { isInlineScript, resolveWorkflowScript } from "./resolve"
 import { WorkflowAgentFailed, WorkflowChildFailed, WorkflowFinished, WorkflowLog, WorkflowPhase, WorkflowStarted } from "./events"
 import { WorkflowPersistence, journalKeyBase } from "./persistence"
 import type { RunSummary } from "./persistence"
-import { Log, Lock } from "@/util"
+import { Log, Lock, Filesystem } from "@/util"
 
 const log = Log.create({ service: "workflow.runtime" })
 
@@ -40,6 +41,8 @@ const DEFAULT_MAX_CONCURRENT = 16
  * workflow() hook re-propagates any child outcome whose error carries this marker,
  * so the fault surfaces at the root run the user launched. */
 const WORKFLOW_STRUCTURAL_ERROR = "WorkflowStructuralError"
+
+type FailReason = "over-cap" | "spawn-reject" | "timeout" | "actor-error" | "no-deliverable"
 
 const HANDOFF_SCHEMA: Record<string, unknown> = {
   type: "object",
@@ -154,6 +157,22 @@ interface AgentOpts {
   phase?: string
   /** Per-call override of the run's agentTimeoutMs (ms). */
   timeoutMs?: number
+  /** Retry policy for transient agent failures. Default: no retry (maxAttempts=1).
+   *  On retryable failures (e.g. timeout), the agent is re-spawned with the same
+   *  prompt and key. Successful results are journaled as usual; each failed
+   *  attempt writes an agent_failed journal event for diagnostics (loadJournal
+   *  skips these — they do not affect resume cache hits). */
+  retry?: {
+    /** Total attempts including the first. Default 1 (no retry). */
+    maxAttempts: number
+    /** Retryable failure reasons. Default ["timeout"]. */
+    on?: FailReason[]
+    /** Backoff between attempts (ms). Default 0. */
+    backoffMs?: number
+    /** Multiplier applied to timeoutMs on each retry (1 = no escalation).
+     *  Default 1. E.g. 1.5 with timeoutMs=300000 → 300s, 450s, 675s. */
+    timeoutEscalation?: number
+  }
 }
 
 export interface Interface {
@@ -543,7 +562,6 @@ export const layer = Layer.effect(
       // Publish a WorkflowAgentFailed event for an agent() call that resolved to
       // null. Pure observability — counters and the agent() return value are
       // unaffected. Wrapped in try/catch so a bus problem can never break a run.
-      type FailReason = "over-cap" | "spawn-reject" | "timeout" | "actor-error" | "no-deliverable"
       const publishAgentFailed = (
         o: AgentOpts,
         reason: FailReason,
@@ -673,7 +691,7 @@ export const layer = Layer.effect(
           publishAgentFailed(o, reason, { actorID, errorMessage })
         }
         scheduleFlush(entry)
-        return value
+        return { value, reason }
       }
 
       // Isolated spawn: fresh worktree, file tools rebound to it via Instance.provide.
@@ -850,39 +868,56 @@ export const layer = Layer.effect(
             return Promise.resolve(journal.results.get(key))
           }
           return (async () => {
-            // Spawn UNDER the semaphore (governs concurrency). The journal append
-            // happens AFTER the slot is released, so file IO never holds a slot.
-            const result = await sem.run(async () =>
-              globalSemLocal.run(async () => {
-                if (entry.agentCount >= lifecycleCap) {
-                  warnCapOnce()
-                  publishAgentFailed(o, "over-cap")
-                  return null
+            const maxAttempts = o.retry?.maxAttempts ?? 1
+            const retryOn = o.retry?.on ?? ["timeout"]
+            const backoffMs = o.retry?.backoffMs ?? 0
+            const escalation = o.retry?.timeoutEscalation ?? 1
+            // Track the effective timeout in a local — do NOT mutate the caller's
+            // opts object (shared opts across parallel() calls would be poisoned).
+            // spawnShared reads opts.timeoutMs via awaitWithTimeout, so we spread
+            // a fresh object per attempt with the escalated value.
+            let effectiveTimeoutMs = o.timeoutMs ?? runAgentTimeoutMs
+
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              if (attempt > 0) {
+                if (backoffMs > 0) await new Promise((r) => setTimeout(r, backoffMs))
+                if (escalation > 1 && effectiveTimeoutMs && effectiveTimeoutMs > 0) {
+                  effectiveTimeoutMs = effectiveTimeoutMs * escalation
                 }
-                entry.agentCount++
-                const actor = spawnRef.current
-                if (!actor) throw new Error("Actor service unavailable")
-                // Resolve the guest's model ref host-side AFTER the journal key was
-                // computed above (the key hashes the raw `o.model` ref, NOT the
-                // resolved struct, so resume keys stay stable across config changes).
-                // Never-throws: an unknown group falls back to input.model.
-                const resolvedModel = await bridge.promise(resolveAgentModel(o.model, input.model, entry.warnedModelRefs))
-                return spawnShared(actor, promptStr, o, resolvedModel)
-              }),
-            )
-            // Cache successful results only (null = failure/spawn-reject/killed →
-            // not journaled → re-runs on resume, self-heal). SYNCHRONOUS append so
-            // the result is durable the instant it resolves: a mid-run process exit
-            // / SIGKILL / deadline leaves a journal with every completed agent, which
-            // is the whole point of resume. A sync write (unlike an awaited async
-            // Effect.promise(fs)) does NOT starve the quickjs sandbox pump — verified.
-            // Effect.ignore'd so a write failure can't break the agent.
-            if (result !== null) {
-              await Effect.runPromise(
-                WorkflowPersistence.appendJournalSync(runID, [{ t: "agent", key, result, pass }]).pipe(Effect.ignore),
+              }
+              const attemptOpts = attempt === 0 ? o : { ...o, timeoutMs: effectiveTimeoutMs }
+              // Spawn UNDER the semaphore (governs concurrency). The journal append
+              // happens AFTER the slot is released, so file IO never holds a slot.
+              const outcome = await sem.run(async () =>
+                globalSemLocal.run(async () => {
+                  if (entry.agentCount >= lifecycleCap) {
+                    warnCapOnce()
+                    publishAgentFailed(attemptOpts, "over-cap")
+                    return { value: null as unknown, reason: "over-cap" as FailReason }
+                  }
+                  entry.agentCount++
+                  const actor = spawnRef.current
+                  if (!actor) throw new Error("Actor service unavailable")
+                  const resolvedModel = await bridge.promise(resolveAgentModel(attemptOpts.model, input.model, entry.warnedModelRefs))
+                  return spawnShared(actor, promptStr, attemptOpts, resolvedModel)
+                }),
               )
+              if (outcome.value !== null) {
+                // Retry success: roll back failed counter increments from prior attempts.
+                if (attempt > 0) entry.failed -= attempt
+                await Effect.runPromise(
+                  WorkflowPersistence.appendJournalSync(runID, [{ t: "agent", key, result: outcome.value, pass }]).pipe(Effect.ignore),
+                )
+                return outcome.value
+              }
+              // Failed: write agent_failed journal event for diagnostics (loadJournal
+              // skips these — they do not affect resume cache hits).
+              await Effect.runPromise(
+                WorkflowPersistence.appendJournalSync(runID, [{ t: "agent_failed", key, reason: outcome.reason, attempt, pass }]).pipe(Effect.ignore),
+              )
+              if (!retryOn.includes(outcome.reason)) break
             }
-            return result
+            return null
           })()
         }
         return sem.run(async () =>
@@ -1097,7 +1132,16 @@ export const layer = Layer.effect(
           // gone) must never fail the run, and wait-ers are already unblocked
           // above by Deferred.succeed. Skipped when notifyOnTerminal === false (the
           // tool's sync path returns the result inline; a notify would duplicate it).
-          if (input.notifyOnTerminal !== false)
+          if (input.notifyOnTerminal !== false) {
+            const notifyResult = JSON.stringify(result.success ?? null)
+            let content: string
+            if (notifyResult.length > 4000) {
+              const sp = path.join(workspaceRoot, ".workflow-results", `${runID}.json`)
+              yield* Effect.promise(() => Filesystem.write(sp, notifyResult)).pipe(Effect.ignore)
+              content = `Workflow completed. run_id: ${runID}\n${notifyResult.slice(0, 4000)} …(truncated, ${notifyResult.length} bytes total)\nFull result spilled to: ${sp}`
+            } else {
+              content = `Workflow completed. run_id: ${runID}\n${notifyResult}`
+            }
             yield* inbox
               .send({
                 receiverSessionID: input.sessionID,
@@ -1105,9 +1149,10 @@ export const layer = Layer.effect(
                 senderSessionID: input.sessionID,
                 senderActorID: "workflow",
                 type: "actor_notification",
-                content: `Workflow completed. run_id: ${runID}\n` + JSON.stringify(result.success ?? null).slice(0, 4000),
+                content,
               })
               .pipe(Effect.ignore)
+          }
           return
         }
         // Non-success terminal: reclaim in-flight agents + worktrees so a

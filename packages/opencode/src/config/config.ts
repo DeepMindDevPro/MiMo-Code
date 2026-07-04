@@ -475,6 +475,7 @@ export interface Interface {
   readonly update: (config: Info) => Effect.Effect<void>
   readonly updateGlobal: (config: Info) => Effect.Effect<Info>
   readonly invalidate: (wait?: boolean) => Effect.Effect<void>
+  readonly refresh: () => Effect.Effect<void>
   readonly directories: () => Effect.Effect<string[]>
   readonly waitForDependencies: () => Effect.Effect<void>
 }
@@ -1001,6 +1002,11 @@ export const layer = Layer.effect(
       else void task
     })
 
+    const refresh = Effect.fn("Config.refresh")(function* () {
+      yield* invalidateGlobal
+      yield* InstanceState.invalidate(state)
+    })
+
     const updateGlobal = Effect.fn("Config.updateGlobal")(function* (config: Info) {
       const file = globalConfigFile()
       const before = (yield* readConfigFile(file)) ?? "{}"
@@ -1028,6 +1034,7 @@ export const layer = Layer.effect(
       update,
       updateGlobal,
       invalidate,
+      refresh,
       directories,
       waitForDependencies,
     })

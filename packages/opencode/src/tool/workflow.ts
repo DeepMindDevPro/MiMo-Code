@@ -2,9 +2,12 @@ import * as Tool from "./tool"
 import DESCRIPTION from "./workflow.txt"
 import z from "zod"
 import { Effect, Fiber } from "effect"
+import path from "path"
 import { Config } from "../config"
 import { workflowRef } from "@/workflow/runtime-ref"
 import { BuiltinWorkflow } from "@/workflow/builtin"
+import { Instance } from "../project/instance"
+import { Filesystem } from "@/util"
 import type { SessionID } from "../session/schema"
 
 const id = "workflow"
@@ -77,6 +80,20 @@ function capTranscript(t: readonly TranscriptEntry[]): TranscriptEntry[] {
     { kind: "log", text: `…(${omitted} lines omitted)` },
     ...t.slice(t.length - TRANSCRIPT_TAIL),
   ]
+}
+
+// Inline result threshold: results at or below this size are returned inline as
+// before. Larger results are spilled to a file under the workspace and the
+// inline output is replaced with a truncated preview + the absolute spill path,
+// which the agent can Read (supports offset/limit for large files). This avoids
+// silent data loss when a workflow's return value exceeds the tool-output
+// channel's practical limit (e.g. 6 parallel agents each producing tens of KB).
+const INLINE_RESULT_LIMIT = 4000
+const SPILL_DIR = ".workflow-results"
+
+function spillPath(runID: string, workspace: string | undefined): string {
+  const root = workspace ?? Instance.worktree
+  return path.join(root, SPILL_DIR, `${runID}.json`)
 }
 
 export const WorkflowTool = Tool.define<typeof parameters, Metadata, Config.Service>(
@@ -202,12 +219,19 @@ export const WorkflowTool = Tool.define<typeof parameters, Metadata, Config.Serv
         const lines = finalTranscript.map((e) => (e.kind === "phase" ? `▸ ${e.text}` : `  ${e.text}`))
         if (outcome.status === "completed") {
           const result = JSON.stringify(outcome.result ?? null)
-          const truncated = result.length > 4000 ? result.slice(0, 4000) + " …(truncated)" : result
+          let resultLine: string
+          if (result.length > INLINE_RESULT_LIMIT) {
+            const sp = spillPath(runID, input.workspace)
+            yield* Effect.promise(() => Filesystem.write(sp, result))
+            resultLine = `${result.slice(0, INLINE_RESULT_LIMIT)} …(truncated, ${result.length} bytes total)\nFull result spilled to: ${sp}\nUse the Read tool to access it (supports offset/limit for large files).`
+          } else {
+            resultLine = result
+          }
           return {
             title: `workflow ${label} completed`,
             output:
               (lines.length ? lines.join("\n") + "\n\n" : "") +
-              `Result: ${truncated}\nrun_id: ${runID}`,
+              `Result: ${resultLine}\nrun_id: ${runID}`,
             metadata: { runID, status: "completed", transcript: finalTranscript } satisfies Metadata,
           }
         }
