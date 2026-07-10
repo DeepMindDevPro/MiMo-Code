@@ -7,6 +7,7 @@ const CHINA_POPULAR_BEFORE_ALIBABA = [
   "moonshotai",
   "moonshotai-cn",
   "kimi-for-coding",
+  "kimi-proxy",
   "stepfun",
 ] as const
 

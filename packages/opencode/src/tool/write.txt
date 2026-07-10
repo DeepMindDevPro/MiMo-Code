@@ -2,9 +2,10 @@ Writes a file to the local filesystem.
 
 Usage:
 - The file_path parameter should be an absolute path.
-- This tool will overwrite the existing file if there is one at the provided path.
-- If this is an existing file, you MUST use the `read` tool first to read the file's contents. This tool will fail if you did not read the file first.
+- The `mode` parameter controls write behavior:
+  - "overwrite" (default): replaces the entire file content. If the file exists, you MUST use the `read` tool first to read the file's contents. This tool will fail if you did not read the file first.
+  - "append": adds content to the end of the existing file. Creates the file if it doesn't exist. No prior `read` required. Use this mode for chunked writing of large files (≥4000 chars): make multiple `write` calls with mode="append", each with a small content chunk (≤4000 chars). This avoids the model abandoning the tool_use mid-generation on long inputs.
+- For large files, prefer chunked writing: one `write` with mode="overwrite" for the first chunk, then `write` with mode="append" for each subsequent chunk. Keep each chunk ≤4000 chars.
 - ALWAYS prefer editing existing files in the codebase. NEVER write new files unless explicitly required.
 - NEVER proactively create documentation files (*.md) or README files. Only create documentation files if explicitly requested by the User.
 - Only use emojis if the user explicitly requests it. Avoid writing emojis to files unless asked.
-- For large files, prefer writing the content in multiple smaller steps rather than one big call: a single very large write may exceed the output limit and get truncated, leaving the file incomplete or corrupted. Write an initial portion with this tool, then add the remaining sections with follow-up Edit calls.

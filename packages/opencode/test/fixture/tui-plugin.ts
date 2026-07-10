@@ -282,6 +282,9 @@ export function createTuiPluginApi(opts: Opts = {}): HostPluginApi {
       get vcs() {
         return opts.state?.vcs
       },
+      get global_stats() {
+        return undefined
+      },
       session: {
         count: opts.state?.session?.count ?? (() => 0),
         diff: opts.state?.session?.diff ?? (() => []),

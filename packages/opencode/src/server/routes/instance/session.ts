@@ -14,6 +14,7 @@ import { SessionStatus } from "@/session/status"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
 import { Effect } from "effect"
+import { sql } from "drizzle-orm"
 import { Agent } from "@/agent/agent"
 import { Snapshot } from "@/snapshot"
 import { Command } from "@/command"
@@ -31,6 +32,9 @@ import { Bus } from "@/bus"
 import { NamedError } from "@mimo-ai/shared/util/error"
 import { jsonRequest, runRequest } from "./trace"
 import { RateLimitMiddleware } from "../../rate-limit"
+import { Database } from "../../../storage"
+import { MessageTable } from "../../../session/session.sql"
+import { ActorRegistryTable } from "../../../actor/actor.sql"
 
 const log = Log.create({ service: "server" })
 
@@ -1295,6 +1299,64 @@ export const SessionRoutes = lazy(() =>
           }),
         )
         return c.json(actors)
+      },
+    )
+    .get(
+      "/:sessionID/tokens",
+      describeRoute({
+        summary: "Get workflow subagent token usage for a session",
+        description:
+          "Aggregate token usage from workflow subagent sessions linked to this session.",
+        operationId: "session.tokens",
+        responses: {
+          200: {
+            description: "Token usage from workflow subagents",
+            content: {
+              "application/json": {
+                schema: resolver(
+                  z.object({
+                    input: z.number(),
+                    output: z.number(),
+                    reasoning: z.number(),
+                  }),
+                ),
+              },
+            },
+          },
+        },
+      }),
+      validator(
+        "param",
+        z.object({
+          sessionID: SessionID.zod,
+        }),
+      ),
+      async (c) => {
+        const sessionID = c.req.valid("param").sessionID
+        const row = Database.use((db) =>
+          db
+            .select({
+              input: sql`COALESCE(SUM(json_extract(${MessageTable.data}, '$.tokens.input')), 0)`,
+              output: sql`COALESCE(SUM(json_extract(${MessageTable.data}, '$.tokens.output')), 0)`,
+              reasoning: sql`COALESCE(SUM(json_extract(${MessageTable.data}, '$.tokens.reasoning')), 0)`,
+            })
+            .from(MessageTable)
+            .where(sql`
+              json_extract(${MessageTable.data}, '$.role') = 'assistant'
+              AND ${MessageTable.session_id} = ${sessionID}
+              AND ${MessageTable.agent_id} IN (
+                SELECT ${ActorRegistryTable.actor_id} FROM ${ActorRegistryTable}
+                WHERE ${ActorRegistryTable.session_id} = ${sessionID}
+                  AND ${ActorRegistryTable.mode} = 'subagent'
+              )
+            `)
+            .get(),
+        )
+        return c.json({
+          input: Number(row?.input ?? 0),
+          output: Number(row?.output ?? 0),
+          reasoning: Number(row?.reasoning ?? 0),
+        })
       },
     ),
 )

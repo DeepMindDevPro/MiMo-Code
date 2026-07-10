@@ -357,12 +357,12 @@ export const layer: Layer.Layer<
             ctx.reasoningMap[value.id].text = ctx.reasoningMap[value.id].text
             ctx.reasoningMap[value.id].time = { ...ctx.reasoningMap[value.id].time, end: Date.now() }
             if (value.providerMetadata) ctx.reasoningMap[value.id].metadata = value.providerMetadata
-            // GLM-5.2 preserved thinking: JD proxy doesn't return signature_delta,
-            // so AI SDK won't replay reasoning content in subsequent requests.
-            // Inject a synthetic signature so AI SDK includes the thinking block
-            // when building the next request's messages.
+            // Internal proxy (kimi-proxy / glm52) doesn't return signature_delta, so AI SDK
+            // won't replay reasoning content in subsequent requests. Inject a synthetic
+            // signature so AI SDK includes the thinking block when building the next
+            // request's messages. Applies to all internal-proxy reasoning models.
             else if (!ctx.reasoningMap[value.id].metadata) {
-              ctx.reasoningMap[value.id].metadata = { anthropic: { signature: "glm52-preserved" } }
+              ctx.reasoningMap[value.id].metadata = { anthropic: { signature: "kimi-preserved" } }
             }
             yield* session.updatePart(ctx.reasoningMap[value.id])
             delete ctx.reasoningMap[value.id]

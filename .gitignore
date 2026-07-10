@@ -73,3 +73,13 @@ scripts/
 docs/
 packages/opencode/1
 packages/opencode/test/lsp/logging-verify.test.ts
+
+# Local MCP server (contains proxy-specific env wiring)
+diagram-vision-mcp/
+
+# Workflow run artifacts (regenerated per run)
+.workflow-results/
+
+# Internal analysis docs
+packages/opencode/cross-validate-*.md
+packages/opencode/vision-vs-direct-compare.md

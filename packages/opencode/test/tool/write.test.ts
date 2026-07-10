@@ -128,6 +128,79 @@ describe("tool.write", () => {
     )
   })
 
+  describe("append mode", () => {
+    it.live("appends content to existing file", () =>
+      provideTmpdirInstance((dir) =>
+        Effect.gen(function* () {
+          const filepath = path.join(dir, "append.txt")
+          yield* Effect.promise(() => fs.writeFile(filepath, "line1\n", "utf-8"))
+          const result = yield* run({ file_path: filepath, content: "line2\n", mode: "append" })
+
+          expect(result.output).toContain("Appended to file successfully")
+          expect(result.metadata.exists).toBe(true)
+
+          const content = yield* Effect.promise(() => fs.readFile(filepath, "utf-8"))
+          expect(content).toBe("line1\nline2\n")
+        }),
+      ),
+    )
+
+    it.live("creates file if it doesn't exist (append to non-existent)", () =>
+      provideTmpdirInstance((dir) =>
+        Effect.gen(function* () {
+          const filepath = path.join(dir, "new-append.txt")
+          const result = yield* run({ file_path: filepath, content: "first chunk\n", mode: "append" })
+
+          expect(result.output).toContain("Appended to file successfully")
+          expect(result.metadata.exists).toBe(false)
+
+          const content = yield* Effect.promise(() => fs.readFile(filepath, "utf-8"))
+          expect(content).toBe("first chunk\n")
+        }),
+      ),
+    )
+
+    it.live("multiple appends accumulate correctly", () =>
+      provideTmpdirInstance((dir) =>
+        Effect.gen(function* () {
+          const filepath = path.join(dir, "chunks.txt")
+          yield* run({ file_path: filepath, content: "chunk1\n", mode: "overwrite" })
+          yield* run({ file_path: filepath, content: "chunk2\n", mode: "append" })
+          yield* run({ file_path: filepath, content: "chunk3\n", mode: "append" })
+
+          const content = yield* Effect.promise(() => fs.readFile(filepath, "utf-8"))
+          expect(content).toBe("chunk1\nchunk2\nchunk3\n")
+        }),
+      ),
+    )
+
+    it.live("overwrite mode replaces content (does not append)", () =>
+      provideTmpdirInstance((dir) =>
+        Effect.gen(function* () {
+          const filepath = path.join(dir, "ow.txt")
+          yield* run({ file_path: filepath, content: "original\n", mode: "overwrite" })
+          yield* run({ file_path: filepath, content: "replaced\n", mode: "overwrite" })
+
+          const content = yield* Effect.promise(() => fs.readFile(filepath, "utf-8"))
+          expect(content).toBe("replaced\n")
+        }),
+      ),
+    )
+
+    it.live("default mode is overwrite (no mode param)", () =>
+      provideTmpdirInstance((dir) =>
+        Effect.gen(function* () {
+          const filepath = path.join(dir, "default.txt")
+          yield* run({ file_path: filepath, content: "first\n" })
+          yield* run({ file_path: filepath, content: "second\n" })
+
+          const content = yield* Effect.promise(() => fs.readFile(filepath, "utf-8"))
+          expect(content).toBe("second\n")
+        }),
+      ),
+    )
+  })
+
   describe("file permissions", () => {
     it.live("sets file permissions when writing sensitive data", () =>
       provideTmpdirInstance((dir) =>

@@ -180,7 +180,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           },
         },
       }),
-    glm52: () =>
+    "kimi-proxy": () =>
       Effect.succeed({
         autoload: false,
         options: {
@@ -198,13 +198,47 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
               headers.delete("anthropic-beta")
               init.headers = headers
             }
-            if (init?.body && typeof init.body === "string") {
+
+            // Inject prompt_cache_key: Kimi Coding Agent best practice for multi-turn
+            // cache hit rate. @ai-sdk/anthropic doesn't set this natively (it's a
+            // Moonshot extension, not standard Anthropic). Internal proxy accepts the field.
+            // Use system-message hash as a stable per-session cache key.
+            if (init?.method === "POST" && init?.body) {
               try {
-                const body = JSON.parse(init.body)
-                init.body = JSON.stringify(stripGlm52Fields(body))
-              } catch {
-                // If body is not valid JSON, leave as-is
+                const body = JSON.parse(init.body as string)
+                if (!body.prompt_cache_key) {
+                  const systemStr = typeof body.system === "string" ? body.system : JSON.stringify(body.system ?? "")
+                  if (systemStr) body.prompt_cache_key = String(Hash.fast(systemStr))
+                }
+                init.body = JSON.stringify(body)
+              } catch {}
+            }
+
+            const maxRetries = 3
+            const backoffMs = [5000, 10000, 20000]
+            for (let attempt = 0; attempt <= maxRetries; attempt++) {
+              const res = await fetch(input, init)
+
+              if (!res.ok && attempt === 0) {
+                log.warn(`[kimi-proxy] request failed: ${res.status}`)
               }
+
+              if (attempt < maxRetries) {
+                let shouldRetry = res.status === 429
+                if (!shouldRetry && res.headers.get("content-type")?.includes("application/json")) {
+                  try {
+                    const body = await res.clone().json()
+                    // Proxy rate limit message — some proxies return Chinese error text
+                    // instead of HTTP 429. Treat it as a retryable rate-limit condition.
+                    if (body?.error?.message?.includes("访问限制")) shouldRetry = true
+                  } catch {}
+                }
+                if (shouldRetry) {
+                  await new Promise((r) => setTimeout(r, backoffMs[attempt]))
+                  continue
+                }
+              }
+              return res
             }
             return fetch(input, init)
           },
@@ -1512,7 +1546,7 @@ const layer: Layer.Layer<
 
         if (baseURL !== undefined) options["baseURL"] = baseURL
         if (options["apiKey"] === undefined && options["authToken"] === undefined && provider.key) {
-          if (model.providerID === "glm52") {
+          if (model.providerID === "glm52" || model.providerID === "kimi-proxy") {
             options["authToken"] = provider.key
           } else {
             options["apiKey"] = provider.key
@@ -1609,6 +1643,10 @@ const layer: Layer.Layer<
             // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
             timeout: false,
           })
+
+          if (!res.ok && model.providerID === "glm52") {
+            log.warn(`[glm52] request failed: ${res.status}`)
+          }
 
           if (!chunkAbortCtl) return res
           return wrapSSE(res, chunkTimeout, chunkAbortCtl)

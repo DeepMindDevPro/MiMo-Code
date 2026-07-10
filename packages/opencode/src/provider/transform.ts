@@ -26,6 +26,10 @@ function supportsImageInput(model: Provider.Model): boolean {
     if (id.includes("v2.5-pro")) return false
     if (id === "mimo-auto" || id.includes("v2.5")) return true
   }
+  if (model.providerID === "kimi-proxy") return true
+  // GLM-5.2 proxy is text-only (models.dev: input=["text"], attachment=false).
+  // The catalog fallback below may return true erroneously, so gate it explicitly.
+  if (model.providerID === "glm52") return false
   // Claude and GPT models are all multimodal regardless of catalog data.
   const id = model.id.toLowerCase()
   const apiID = model.api.id.toLowerCase()
@@ -37,6 +41,7 @@ function supportsImageInput(model: Provider.Model): boolean {
 export const OUTPUT_TOKEN_MAX = Flag.MIMOCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX || 32_000
 const MIMO_OUTPUT_TOKEN_MAX = 128_000
 const GLM52_OUTPUT_TOKEN_MAX = 131_072
+const K2_7_OUTPUT_TOKEN_MAX = 131_072
 
 // Maps npm package to the key the AI SDK expects for providerOptions
 function sdkKey(npm: string): string | undefined {
@@ -516,7 +521,9 @@ export function temperature(model: Provider.Model) {
   if (id.includes("minimax-m2")) return 1.0
   if (id.includes("mimo")) return 1.0
   if (id.includes("kimi-k2")) {
-    // kimi-k2-thinking & kimi-k2.5 && kimi-k2p5 && kimi-k2-5
+    // kimi-k2-thinking & kimi-k2.5 & kimi-k2p5 & kimi-k2-5 & kimi-k2.7-code
+    // OFFICIAL FIXED VALUE: Kimi docs mandate temperature=1.0 for all k2.5+ thinking
+    // models. Any other value returns 400. Do NOT change without updating the model.
     if (["thinking", "k2.", "k2p", "k2-5"].some((s) => id.includes(s))) {
       return 1.0
     }
@@ -528,7 +535,9 @@ export function temperature(model: Provider.Model) {
 export function topP(model: Provider.Model) {
   const id = model.id.toLowerCase()
   if (id.includes("qwen")) return 1
-  if (["minimax-m2", "gemini", "kimi-k2.5", "kimi-k2p5", "kimi-k2-5"].some((s) => id.includes(s))) {
+  // OFFICIAL FIXED VALUE: Kimi docs mandate top_p=0.95 for k2.5+/k2.6/k2.7-code.
+  // Any other value returns 400. Do NOT change without updating the model.
+  if (["minimax-m2", "gemini", "kimi-k2.5", "kimi-k2p5", "kimi-k2-5", "kimi-k2.7"].some((s) => id.includes(s))) {
     return 0.95
   }
   return undefined
@@ -1172,6 +1181,9 @@ export function maxOutputTokens(model: Provider.Model): number {
   }
   if (model.providerID === "glm52") {
     return model.limit.output || GLM52_OUTPUT_TOKEN_MAX
+  }
+  if (model.providerID === "kimi-proxy") {
+    return model.limit.output || K2_7_OUTPUT_TOKEN_MAX
   }
   return Math.min(model.limit.output, OUTPUT_TOKEN_MAX) || OUTPUT_TOKEN_MAX
 }

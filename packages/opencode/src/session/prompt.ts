@@ -2185,6 +2185,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               "Your previous response contained no usable answer (it had only reasoning, or was empty).",
               "Provide a final answer to the user now, or call a valid tool to make progress on the task.",
               "Do not respond with only reasoning/thinking.",
+              input.reason.startsWith("intent-without-action")
+                ? "You emitted a short intent statement (e.g. \"现在写入\") WITHOUT a tool_use block. If you intended to take an action, emit the tool_use block NOW with no preamble — do NOT repeat the announcement. If the content is large (≥4000 chars), write the skeleton first via `write`, then append sections via `edit`. If this was your final answer (not an intent to act), restate it as a complete answer."
+                : "",
               "</system-reminder>",
             ].join("\n"),
           } satisfies MessageV2.TextPart)
@@ -2907,7 +2910,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   messages: [...modelMsgs, ...(isLastStep ? [{ role: "user" as const, content: MAX_STEPS }] : [])],
                   tools,
                   model,
-                  toolChoice: isLastStep ? "none" : format.type === "json_schema" ? "required" : undefined,
+                  toolChoice: isLastStep ? "none" : format.type === "json_schema" ? (model.providerID === "kimi-proxy" ? undefined : "required") : undefined,
                   agentID: lastUser.agentID,
                 })
                 .pipe(
@@ -3066,7 +3069,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               messages: [...modelMsgs, ...(isLastStep ? [{ role: "user" as const, content: MAX_STEPS }] : [])],
               tools,
               model,
-              toolChoice: isLastStep ? ("none" as const) : format.type === "json_schema" ? ("required" as const) : undefined,
+              toolChoice: isLastStep ? ("none" as const) : format.type === "json_schema" ? (model.providerID === "kimi-proxy" ? undefined : ("required" as const)) : undefined,
               agentID: lastUser.agentID,
             }
 

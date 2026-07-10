@@ -8,6 +8,7 @@ import PROMPT_BEAST from "./prompt/beast.txt"
 import PROMPT_GEMINI from "./prompt/gemini.txt"
 import PROMPT_GPT from "./prompt/gpt.txt"
 import PROMPT_KIMI from "./prompt/kimi.txt"
+import PROMPT_KIMI_K27_CODE from "./prompt/kimi-k27-code.txt"
 import PROMPT_GLM52 from "./prompt/glm52.txt"
 
 import PROMPT_CODEX from "./prompt/codex.txt"
@@ -29,6 +30,7 @@ export function provider(model: Provider.Model) {
   if (model.api.id.includes("gemini-")) return [PROMPT_GEMINI]
   if (model.api.id.includes("claude")) return [PROMPT_ANTHROPIC]
   if (model.api.id.toLowerCase().includes("trinity")) return [PROMPT_TRINITY]
+  if (model.api.id.toLowerCase().includes("k2.7")) return [PROMPT_KIMI_K27_CODE]
   if (model.api.id.toLowerCase().includes("kimi")) return [PROMPT_KIMI]
   if (model.providerID === "glm52" || model.api.id.toLowerCase().includes("glm")) return [PROMPT_GLM52]
   return [PROMPT_DEFAULT]

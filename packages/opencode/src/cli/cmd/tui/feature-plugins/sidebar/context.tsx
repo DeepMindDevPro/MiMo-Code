@@ -15,6 +15,50 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
   const theme = () => props.api.theme.current
   const msg = createMemo(() => props.api.state.session.messages(props.session_id))
   const cost = createMemo(() => msg().reduce((sum, item) => sum + (item.role === "assistant" ? item.cost : 0), 0))
+  const directTokens = createMemo(() =>
+    msg().reduce(
+      (sum, item) =>
+        item.role !== "assistant"
+          ? sum
+          : {
+              input: sum.input + item.tokens.input,
+              output: sum.output + item.tokens.output + item.tokens.reasoning,
+            },
+      { input: 0, output: 0 },
+    ),
+  )
+
+  const [workflowTokens, setWorkflowTokens] = createSignal({ input: 0, output: 0 })
+
+  createEffect(() => {
+    const sid = props.session_id
+    let cancelled = false
+    const fetchTokens = async () => {
+      try {
+        const res = await props.api.client.session.tokens({ sessionID: sid })
+        if (cancelled) return
+        const data = res.data
+        if (data) {
+          setWorkflowTokens({
+            input: data.input ?? 0,
+            output: (data.output ?? 0) + (data.reasoning ?? 0),
+          })
+        }
+      } catch {}
+    }
+    fetchTokens()
+    const interval = setInterval(fetchTokens, 5000)
+    onCleanup(() => {
+      cancelled = true
+      clearInterval(interval)
+    })
+  })
+
+  const sessionTokens = createMemo(() => {
+    const d = directTokens()
+    const wf = workflowTokens()
+    return { input: d.input + wf.input, output: d.output + wf.output }
+  })
 
   const [tick, setTick] = createSignal(Date.now())
 
@@ -82,6 +126,8 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
     }
   })
 
+  const globalStats = createMemo(() => props.api.state.global_stats)
+
   return (
     <box>
       <text fg={theme().text}>
@@ -91,6 +137,16 @@ function View(props: { api: TuiPluginApi; session_id: string }) {
       <text fg={theme().textMuted}>{state().percent ?? 0}% used</text>
       <Show when={tpsLabel()}>{(label) => <text fg={theme().textMuted}>{label()}</text>}</Show>
       <text fg={theme().textMuted}>{money.format(cost())} spent</text>
+      <text fg={theme().textMuted}>
+        Session {sessionTokens().input.toLocaleString()} in / {sessionTokens().output.toLocaleString()} out
+      </text>
+      <Show when={globalStats()}>
+        {(stats) => (
+          <text fg={theme().textMuted}>
+            Total {stats().tokens.input.toLocaleString()} in / {stats().tokens.output.toLocaleString()} out
+          </text>
+        )}
+      </Show>
     </box>
   )
 }

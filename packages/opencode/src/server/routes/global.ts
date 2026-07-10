@@ -2,12 +2,15 @@ import { Hono, type Context } from "hono"
 import { describeRoute, resolver, validator } from "hono-openapi"
 import { streamSSE } from "hono/streaming"
 import { Effect } from "effect"
+import { sql } from "drizzle-orm"
 import z from "zod"
 import { BusEvent } from "@/bus/bus-event"
 import { SyncEvent } from "@/sync"
 import { GlobalBus } from "@/bus/global"
 import { AppRuntime } from "@/effect/app-runtime"
 import { AsyncQueue } from "@/util/queue"
+import { Database } from "../../storage"
+import { MessageTable } from "../../session/session.sql"
 import { Instance } from "../../project/instance"
 import { Installation } from "@/installation"
 import { InstallationVersion } from "@/installation/version"
@@ -362,6 +365,58 @@ export const GlobalRoutes = lazy(() =>
       async (c) => {
         const { sources, force } = c.req.valid("json")
         return c.json(await ExternalImport.runAll({ sources, force }))
+      },
+    )
+    .get(
+      "/stats",
+      describeRoute({
+        summary: "Get token usage statistics",
+        description: "Aggregate token usage across all sessions via SQL-level aggregation.",
+        operationId: "global.stats",
+        responses: {
+          200: {
+            description: "Token usage statistics",
+            content: {
+              "application/json": {
+                schema: resolver(
+                  z.object({
+                    totalSessions: z.number(),
+                    totalMessages: z.number(),
+                    tokens: z.object({
+                      input: z.number(),
+                      output: z.number(),
+                      reasoning: z.number(),
+                    }),
+                  }),
+                ),
+              },
+            },
+          },
+        },
+      }),
+      async (c) => {
+        const row = Database.use((db) =>
+          db
+            .select({
+              totalMessages: sql`count(*)`,
+              sessions: sql`count(distinct ${MessageTable.session_id})`,
+              input: sql`COALESCE(SUM(json_extract(${MessageTable.data}, '$.tokens.input')), 0)`,
+              output: sql`COALESCE(SUM(json_extract(${MessageTable.data}, '$.tokens.output')), 0)`,
+              reasoning: sql`COALESCE(SUM(json_extract(${MessageTable.data}, '$.tokens.reasoning')), 0)`,
+            })
+            .from(MessageTable)
+            .where(sql`json_extract(${MessageTable.data}, '$.role') = 'assistant'`)
+            .get(),
+        )
+        return c.json({
+          totalSessions: row?.sessions ?? 0,
+          totalMessages: row?.totalMessages ?? 0,
+          tokens: {
+            input: row?.input ?? 0,
+            output: row?.output ?? 0,
+            reasoning: row?.reasoning ?? 0,
+          },
+        })
       },
     ),
 )

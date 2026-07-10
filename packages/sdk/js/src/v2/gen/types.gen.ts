@@ -3046,6 +3046,30 @@ export type GlobalImportRunResponses = {
 
 export type GlobalImportRunResponse = GlobalImportRunResponses[keyof GlobalImportRunResponses]
 
+export type GlobalStatsData = {
+  body?: never
+  path?: never
+  query?: never
+  url: "/global/stats"
+}
+
+export type GlobalStatsResponses = {
+  /**
+   * Token usage statistics
+   */
+  200: {
+    totalSessions: number
+    totalMessages: number
+    tokens: {
+      input: number
+      output: number
+      reasoning: number
+    }
+  }
+}
+
+export type GlobalStatsResponse = GlobalStatsResponses[keyof GlobalStatsResponses]
+
 export type AuthRemoveData = {
   body?: never
   path: {
@@ -5157,6 +5181,31 @@ export type SessionActorsResponses = {
    */
   200: unknown
 }
+
+export type SessionTokensData = {
+  body?: never
+  path: {
+    sessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/tokens"
+}
+
+export type SessionTokensResponses = {
+  /**
+   * Token usage from workflow subagents
+   */
+  200: {
+    input: number
+    output: number
+    reasoning: number
+  }
+}
+
+export type SessionTokensResponse = SessionTokensResponses[keyof SessionTokensResponses]
 
 export type PermissionReplyData = {
   body?: {

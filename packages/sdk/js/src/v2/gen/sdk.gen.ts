@@ -60,6 +60,7 @@ import type {
   GlobalImportRunErrors,
   GlobalImportRunResponses,
   GlobalImportScanResponses,
+  GlobalStatsResponses,
   GlobalUpgradeErrors,
   GlobalUpgradeResponses,
   InstanceDisposeResponses,
@@ -171,6 +172,7 @@ import type {
   SessionTaskResponses,
   SessionTodoErrors,
   SessionTodoResponses,
+  SessionTokensResponses,
   SessionUnrevertErrors,
   SessionUnrevertResponses,
   SessionUnshareErrors,
@@ -409,6 +411,18 @@ export class Global extends HeyApiClient {
         ...options?.headers,
         ...params.headers,
       },
+    })
+  }
+
+  /**
+   * Get token usage statistics
+   *
+   * Aggregate token usage across all sessions via SQL-level aggregation.
+   */
+  public stats<ThrowOnError extends boolean = false>(options?: Options<never, ThrowOnError>) {
+    return (options?.client ?? this.client).get<GlobalStatsResponses, unknown, ThrowOnError>({
+      url: "/global/stats",
+      ...options,
     })
   }
 
@@ -2779,6 +2793,38 @@ export class Session2 extends HeyApiClient {
     )
     return (options?.client ?? this.client).get<SessionActorsResponses, SessionActorsErrors, ThrowOnError>({
       url: "/session/{sessionID}/actors",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Get workflow subagent token usage for a session
+   *
+   * Aggregate token usage from workflow subagent sessions linked to this session.
+   */
+  public tokens<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionTokensResponses, unknown, ThrowOnError>({
+      url: "/session/{sessionID}/tokens",
       ...options,
       ...params,
     })

@@ -64,6 +64,14 @@ function toolPart(messageID: string, opts?: { providerExecuted?: boolean }) {
 // User "m-1" precedes assistant "m-2" so the stale guard (lastUser.id < assistant.id) is satisfied.
 const lastUser = userInfo("m-1")
 
+// User with tools enabled — required for intent-without-action (7.5) to fire.
+function userInfoWithTools(id: string): MessageV2.User {
+  return {
+    ...userInfo(id),
+    tools: { write: true, edit: true, bash: true },
+  } as unknown as MessageV2.User
+}
+
 describe("classifyAssistantStep", () => {
   test("stop + non-empty text => final (not degraded)", () => {
     expect(
@@ -331,5 +339,250 @@ describe("classifyAssistantStep", () => {
       parts: [errPart],
     })
     expect(result).toEqual({ type: "failed", reason: "APIError" })
+  })
+})
+
+describe("classifyAssistantStep 7.5: intent-without-action (GLM-5.2 mitigation)", () => {
+  const userWithTools = userInfoWithTools("m-1")
+
+  test("stop + short intent text + no tool + no reasoning => invalid (nudge fires)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "现在写入完整文件")],
+      }),
+    ).toEqual({
+      type: "invalid",
+      reason: "intent-without-action: short intent statement emitted but no tool call despite tools being available",
+    })
+  })
+
+  test("stop + long intent text (>80 chars) + no tool => invalid (catches long announcements)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "好的，我现在就来把这份完整的链路分析报告写入到指定的目录中，请稍等。")],
+      }).type,
+    ).toBe("invalid")
+  })
+
+  test("stop + English intent 'I'll write the file' => invalid", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "I'll write the file now")],
+      }).type,
+    ).toBe("invalid")
+  })
+
+  test("stop + bare '2' answer + tools enabled => final (not flagged)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "2")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + refusal '我现在不能帮你' => final (refusal guard)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "我现在不能帮你做这个")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + opinion '我现在认为方案B更好' => final (no action verb)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "我现在认为方案B更好")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + 'let me think' => final (no tool-action verb)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "let me think about this")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + noun-phrase answer '创建用户' => final (bare verb, no intent cue)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "创建用户")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + exploratory 'I'll go with option A' => final (i'll without action verb)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "I'll go with option A")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + intent text + reasoning part => invalid (reasoning guard removed — GLM-5.2 always thinks)", () => {
+    // R4 fix was reverted: GLM-5.2 has reasoning_effort=max + preserved thinking,
+    // so it almost always produces a reasoning part. If 7.5 skipped when reasoning
+    // exists, it would NEVER fire for GLM-5.2. Reasoning alone doesn't make a step
+    // "complete" — the bare-announce failure produces reasoning + intent text + NO
+    // tool_use, which is exactly what 7.5 must catch.
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "现在写入"), reasoningPart("m-2", "I need to write the file")],
+      }).type,
+    ).toBe("invalid")
+  })
+
+  test("stop + intent text + successful tool part => continue (tool exists, 7.5 skipped)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "已创建文件"), toolPart("m-2")],
+      }).type,
+    ).toBe("continue")
+  })
+
+  test("stop + intent text + errored tool part => failed (errored tool is terminal, not intent)", () => {
+    const errTool = {
+      ...basePart("m-2"),
+      type: "tool" as const,
+      callID: "call-1",
+      tool: "write",
+      state: { status: "error" as const, error: "aborted", input: {}, time: { start: 1, end: 2 }, metadata: {} },
+    } as unknown as MessageV2.Part
+    // With assistant.error set (errored tool => assistant.error), step 5 fires first → failed
+    const result = classifyAssistantStep({
+      phase: "after-process",
+      lastUser: userWithTools,
+      assistant: assistantInfo("m-2", {
+        finish: "stop",
+        error: new MessageV2.APIError({ message: "write aborted", isRetryable: false }).toObject(),
+      }),
+      parts: [errTool, textPart("m-2", "现在重试")],
+    })
+    expect(result.type).toBe("failed")
+  })
+
+  test("stop + long legitimate answer + short intent => final (mixed, not all intent)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [
+          textPart("m-2", "这是我的详细分析报告，包含三个核心链路的完整调用链路和跨项目交互关系。"),
+          textPart("m-2", "现在写入"),
+        ],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + intent + tools={} (no tools available) => final (7.5 gated)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser, // tools: {}
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "现在写入完整文件")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + intent + reasoning (GLM-5.2 always thinks) => invalid (reasoning guard removed)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "现在写入"), reasoningPart("m-2", "I need to write the file")],
+      }).type,
+    ).toBe("invalid")
+  })
+
+  test("stop + opinion '我现在认为应该创建方案B' => final (opinion markers in REFUSAL_PATTERN)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "我现在认为应该创建方案B")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + soft refusal '我现在不想帮你写入' => final (soft refusal 不想 in REFUSAL_PATTERN)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "我现在不想帮你写入")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + suggestion '我现在建议先创建一个测试' => final (建议 in REFUSAL_PATTERN)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "我现在建议先创建一个测试")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + English opinion 'I think I should create a file' => final (think/should in REFUSAL_PATTERN)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "I think I should create a file")],
+      }),
+    ).toEqual({ type: "final" })
+  })
+
+  test("stop + long intent '我现在就来把这份报告写入到指定目录' => invalid (15-char interval)", () => {
+    expect(
+      classifyAssistantStep({
+        phase: "after-process",
+        lastUser: userWithTools,
+        assistant: assistantInfo("m-2", { finish: "stop" }),
+        parts: [textPart("m-2", "我现在就来把这份报告写入到指定目录")],
+      }).type,
+    ).toBe("invalid")
   })
 })

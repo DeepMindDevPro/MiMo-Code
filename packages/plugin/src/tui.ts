@@ -262,6 +262,16 @@ export type TuiKV = {
   readonly ready: boolean
 }
 
+export type TuiGlobalStats = {
+  totalSessions: number
+  totalMessages: number
+  tokens: {
+    input: number
+    output: number
+    reasoning: number
+  }
+}
+
 export type TuiState = {
   readonly ready: boolean
   readonly config: SdkConfig
@@ -273,6 +283,7 @@ export type TuiState = {
     directory: string
   }
   readonly vcs: { branch?: string } | undefined
+  readonly global_stats: TuiGlobalStats | undefined
   session: {
     count: () => number
     diff: (sessionID: string) => ReadonlyArray<TuiSidebarFileItem>

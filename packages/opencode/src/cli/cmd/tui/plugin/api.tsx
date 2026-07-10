@@ -145,6 +145,9 @@ function stateApi(sync: ReturnType<typeof useSync>): TuiPluginApi["state"] {
         branch: sync.data.vcs.branch,
       }
     },
+    get global_stats() {
+      return sync.data.global_stats
+    },
     session: {
       count() {
         return sync.data.session.length

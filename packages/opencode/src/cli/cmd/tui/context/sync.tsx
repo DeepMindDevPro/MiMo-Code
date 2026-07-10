@@ -185,6 +185,11 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       workflow: {
         [runID: string]: WorkflowRun
       }
+      global_stats: {
+        totalSessions: number
+        totalMessages: number
+        tokens: { input: number; output: number; reasoning: number }
+      } | undefined
     }>({
       provider_next: {
         all: [],
@@ -218,6 +223,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       vcs: undefined,
       actor: {},
       workflow: {},
+      global_stats: undefined,
     })
 
     const event = useEvent()
@@ -714,6 +720,10 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
             sdk.client.provider.auth({ workspace }).then((x) => setStore("provider_auth", reconcile(x.data ?? {}))),
             sdk.client.vcs.get({ workspace }).then((x) => setStore("vcs", reconcile(x.data))),
             project.workspace.sync(),
+            sdk.fetch(`${sdk.url}/global/stats`)
+              .then((r) => r.json())
+              .then((data) => setStore("global_stats", data))
+              .catch(() => {}),
           ]).then(() => {
             setStore("status", "complete")
           })
