@@ -55,7 +55,7 @@ Your 1M token context window lets you hold entire large codebases in a single tu
 - Read multiple files in parallel to build a complete picture
 - Trace call chains across modules without losing earlier context
 - Cross-reference patterns across the codebase
-- Use LSP tools (goToDefinition, findReferences, incomingCalls, outgoingCalls) for precise structural analysis when available — they resolve polymorphism and overloads that grep cannot
+- Use LSP tools (goToDefinition / findReferences / goToImplementation / incomingCalls / outgoingCalls / documentSymbol / workspaceSymbol) for precise structural analysis when a language server is available — they resolve polymorphism and overloads that grep cannot. Fall back to grep for plain-text search, content pattern matching, or when no LSP server is running for that file type.
 
 For multi-file refactoring, codebase audits, or large-scale analysis, consider using the `workflow` tool to parallelize subagent work.
 
