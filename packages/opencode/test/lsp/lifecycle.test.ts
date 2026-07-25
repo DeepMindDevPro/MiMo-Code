@@ -47,13 +47,15 @@ describe("LSP service lifecycle", () => {
   )
 
   it.live("hasClients() returns false for .ts files in instance when LSP is unset", () =>
-    provideTmpdirInstance((dir) =>
-      LSP.Service.use((lsp) =>
-        Effect.gen(function* () {
-          const result = yield* lsp.hasClients(path.join(dir, "test.ts"))
-          expect(result).toBe(false)
-        }),
-      ),
+    provideTmpdirInstance(
+      (dir) =>
+        LSP.Service.use((lsp) =>
+          Effect.gen(function* () {
+            const result = yield* lsp.hasClients(path.join(dir, "test.ts"))
+            expect(result).toBe(false)
+          }),
+        ),
+      { outsideGit: true },
     ),
   )
 

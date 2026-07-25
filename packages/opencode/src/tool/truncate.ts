@@ -14,6 +14,7 @@ const RETENTION = Duration.days(7)
 
 export const MAX_LINES = 2000
 export const MAX_BYTES = 50 * 1024
+export const SINGLE_LINE_PREVIEW_CHARS = 2048
 export const DIR = TRUNCATION_DIR
 export const GLOB = path.join(TRUNCATION_DIR, "*")
 
@@ -167,7 +168,16 @@ export const layer = Layer.effect(
 
       const removed = hitBytes ? totalBytes - bytes : lines.length - out.length
       const unit = hitBytes ? "bytes" : "lines"
-      const preview = out.join("\n")
+      let preview = out.join("\n")
+
+      // Single-line output exceeding maxBytes leaves `out` empty (the loop
+      // breaks on line 0), which would hand the model an empty preview.
+      // Fall back to a character slice of the first line so structured
+      // outputs (e.g. large single-line JSON from MCP tools) still expose
+      // their opening structure instead of a bare truncation hint.
+      if (out.length === 0 && hitBytes && lines.length > 0) {
+        preview = lines[0].slice(0, SINGLE_LINE_PREVIEW_CHARS)
+      }
       const file = yield* write(text)
 
       const hintText = hasActorTool(agent)

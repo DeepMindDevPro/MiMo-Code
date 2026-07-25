@@ -129,7 +129,7 @@ export const Flag = {
   MIMOCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: number("MIMOCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"),
   MIMOCODE_EXPERIMENTAL_OXFMT: MIMOCODE_EXPERIMENTAL || truthy("MIMOCODE_EXPERIMENTAL_OXFMT"),
   MIMOCODE_EXPERIMENTAL_LSP_TY: truthy("MIMOCODE_EXPERIMENTAL_LSP_TY"),
-  MIMOCODE_EXPERIMENTAL_LSP_TOOL: MIMOCODE_EXPERIMENTAL || truthy("MIMOCODE_EXPERIMENTAL_LSP_TOOL"),
+  MIMOCODE_EXPERIMENTAL_LSP_TOOL: !falsy("MIMOCODE_EXPERIMENTAL_LSP_TOOL"),
   // Defaults to true: dynamic workflow + built-in deep-research are on by default.
   // Set MIMOCODE_EXPERIMENTAL_WORKFLOW_TOOL=false to opt out. The env-var name is
   // kept for backwards compat (long-running experiments still pass it as `1`).
@@ -161,6 +161,13 @@ export const Flag = {
   // to the compose agent and are NOT part of builtin skills.
   get MIMOCODE_DISABLE_COMPOSE_SKILLS() {
     return truthy("MIMOCODE_DISABLE_COMPOSE_SKILLS")
+  },
+  // Defaults to false. When enabled, compose-internal skills (compose:plan,
+  // compose:tdd, etc.) that are normally hidden become visible in normal mode
+  // via the skill tool — the full brainstorm→plan→execute→verify→review→merge→
+  // report methodology chain becomes available without switching to compose mode.
+  get MIMOCODE_EXPOSE_COMPOSE_SKILLS() {
+    return truthy("MIMOCODE_EXPOSE_COMPOSE_SKILLS")
   },
   // Disables user-facing builtin skills shipped with the binary (e.g.
   // self-extend). Does not affect compose skills — the two sets are

@@ -27,6 +27,9 @@ let connectError = "Mock transport cannot connect"
 let clientCreateCount = 0
 // Tracks how many times transport.close() is called across all mock transports
 let transportCloseCount = 0
+// L3 regression: captures the capabilities (2nd constructor arg) passed to the
+// real Client by src/mcp/index.ts:332,883. undefined when the src omits it.
+let lastClientCapabilities: any
 
 function getOrCreateClientState(name?: string): MockClientState {
   const key = name ?? "default"
@@ -114,9 +117,13 @@ void mock.module("@modelcontextprotocol/sdk/client/index.js", () => ({
   Client: class MockClient {
     _state!: MockClientState
     transport: any
+    capabilities: any
 
-    constructor(_opts: any) {
+    constructor(_opts: any, options?: any) {
       clientCreateCount++
+      // 2nd arg is ClientOptions { capabilities: {...} }; extract the caps.
+      this.capabilities = options?.capabilities
+      lastClientCapabilities = options?.capabilities
     }
 
     async connect(transport: { start: () => Promise<void> }) {
@@ -129,6 +136,11 @@ void mock.module("@modelcontextprotocol/sdk/client/index.js", () => ({
     setNotificationHandler(schema: unknown, handler: (...args: any[]) => any) {
       this._state?.notificationHandlers.set(schema, handler)
     }
+
+    // src/mcp/index.ts:547,550 calls setRequestHandler for ListRoots/Elicitation.
+    // Mock is a no-op here — real bidirectional protocol is covered by
+    // capabilities.test.ts (in-process SDK Server + InMemoryTransport).
+    setRequestHandler(_schema: unknown, _handler: (...args: any[]) => any) {}
 
     async listTools() {
       if (this._state) this._state.listToolsCalls++
@@ -166,6 +178,7 @@ beforeEach(() => {
   connectError = "Mock transport cannot connect"
   clientCreateCount = 0
   transportCloseCount = 0
+  lastClientCapabilities = undefined
 })
 
 // Import after mocks
@@ -231,6 +244,34 @@ test(
       expect(Object.keys(toolsA).length).toBeGreaterThan(0)
       expect(Object.keys(toolsB).length).toBeGreaterThan(0)
       expect(serverState.listToolsCalls).toBe(1)
+    }),
+  ),
+)
+
+// ========================================================================
+// L3 regression: src/mcp/index.ts passes roots+elicitation capabilities to
+// the Client constructor (2nd arg). Verifies the src change landed and that
+// the new setRequestHandler calls in watch() don't crash the mock path.
+// ========================================================================
+test(
+  "client constructed with roots+elicitation capabilities (L3 regression)",
+  withInstance({}, (mcp) =>
+    Effect.gen(function* () {
+      lastCreatedClientName = "caps-server"
+      const serverState = getOrCreateClientState("caps-server")
+      serverState.tools = [
+        { name: "t", description: "t", inputSchema: { type: "object", properties: {} } },
+      ]
+
+      const addResult = yield* mcp.add("caps-server", {
+        type: "local",
+        command: ["echo", "test"],
+      })
+      expect((addResult.status as any)["caps-server"]?.status ?? (addResult.status as any).status).toBe("connected")
+
+      expect(lastClientCapabilities).toBeDefined()
+      expect(lastClientCapabilities.roots).toBeDefined()
+      expect(lastClientCapabilities.elicitation).toBeDefined()
     }),
   ),
 )

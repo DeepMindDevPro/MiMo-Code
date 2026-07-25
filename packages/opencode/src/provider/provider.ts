@@ -1610,6 +1610,15 @@ const layer: Layer.Layer<
                   parsed.thinking.clear_thinking = false
                 }
                 opts.body = JSON.stringify(parsed)
+                if (process.env.MIMOCODE_DEBUG_GLM52_SCHEMA) {
+                  const tools = Array.isArray(parsed?.tools) ? parsed.tools : []
+                  const actor = tools.find((t: any) => t?.name === "actor")
+                  log.info("[glm52-schema-debug] actor input_schema (model view)", {
+                    tool_count: tools.length,
+                    tool_names: tools.map((t: any) => t?.name),
+                    actor_input_schema: JSON.stringify(actor?.input_schema ?? null, null, 2),
+                  })
+                }
               } catch {
                 // body not valid JSON — leave as-is
               }

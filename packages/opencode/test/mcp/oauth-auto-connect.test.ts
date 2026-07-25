@@ -90,6 +90,11 @@ void mock.module("@modelcontextprotocol/sdk/client/index.js", () => ({
 
     setNotificationHandler() {}
 
+    // src/mcp/index.ts:547,550 calls setRequestHandler for ListRoots/Elicitation
+    // during watch() (invoked via storeClient on the OAuth path). No-op here —
+    // real bidirectional protocol is covered by capabilities.test.ts.
+    setRequestHandler() {}
+
     async listTools() {
       return { tools: [{ name: "test_tool", inputSchema: { type: "object", properties: {} } }] }
     }

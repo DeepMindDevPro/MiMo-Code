@@ -106,6 +106,55 @@ describe("Truncate", () => {
       }),
     )
 
+    it.live("single-line output exceeding maxBytes yields a non-empty preview", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        // Single line larger than maxBytes: the per-line loop breaks on line 0
+        // leaving `out` empty. Without the fallback the model would get a bare
+        // truncation hint with no preview at all.
+        const content = '{"markdown":"## Page 1' + "x".repeat(6000) + '"}'
+        const result = yield* svc.output(content, { maxBytes: 4096 })
+
+        expect(result.truncated).toBe(true)
+        expect(result.content).toContain("bytes truncated...")
+        // Preview must expose the opening structure of the line
+        expect(result.content).toContain('{"markdown":"## Page 1')
+        // The full content must still be spilled to disk for recovery
+        if (!result.truncated) throw new Error("expected truncated")
+        const written = yield* Effect.promise(() => Filesystem.readText(result.outputPath!))
+        expect(written).toBe(content)
+      }),
+    )
+
+    it.live("single-line preview respects SINGLE_LINE_PREVIEW_CHARS cap", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const content = "a".repeat(10000)
+        const result = yield* svc.output(content, { maxBytes: 4096 })
+
+        expect(result.truncated).toBe(true)
+        if (!result.truncated) throw new Error("expected truncated")
+        // The slice is capped at SINGLE_LINE_PREVIEW_CHARS characters; the
+        // truncated marker + hint follow, so content is larger than the slice
+        // but the preview portion must not exceed the cap.
+        expect(result.content).toContain("a".repeat(Truncate.SINGLE_LINE_PREVIEW_CHARS))
+        expect(result.content).not.toContain("a".repeat(Truncate.SINGLE_LINE_PREVIEW_CHARS + 1))
+      }),
+    )
+
+    it.live("single-line fallback also applies in tail direction", () =>
+      Effect.gen(function* () {
+        const svc = yield* Truncate.Service
+        const content = "head-marker" + "z".repeat(6000)
+        const result = yield* svc.output(content, { maxBytes: 4096, direction: "tail" })
+
+        expect(result.truncated).toBe(true)
+        // Tail direction puts the preview at the end of the content block;
+        // the fallback slice still hands back the opening structure.
+        expect(result.content).toContain("head-marker")
+      }),
+    )
+
     it.live("writes full output to file when truncated", () =>
       Effect.gen(function* () {
         const svc = yield* Truncate.Service

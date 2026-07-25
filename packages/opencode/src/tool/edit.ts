@@ -219,6 +219,41 @@ function levenshtein(a: string, b: string): number {
   return matrix[a.length][b.length]
 }
 
+function findSimilarBlock(content: string, oldString: string): string | null {
+  const contentLines = content.split("\n")
+  const searchLines = oldString.split("\n")
+  if (searchLines[searchLines.length - 1] === "") searchLines.pop()
+  const windowSize = searchLines.length
+  if (windowSize === 0 || windowSize > contentLines.length) return null
+
+  const firstSearch = searchLines[0].trim()
+  let bestStart = -1
+  let bestScore = 0.3
+
+  for (let i = 0; i <= contentLines.length - windowSize; i++) {
+    const firstContent = contentLines[i].trim()
+    const maxLen0 = Math.max(firstContent.length, firstSearch.length)
+    const firstScore = maxLen0 === 0 ? 1 : 1 - levenshtein(firstContent, firstSearch) / maxLen0
+    if (firstScore < 0.4) continue
+
+    let score = firstScore
+    for (let j = 1; j < windowSize; j++) {
+      const a = contentLines[i + j].trim()
+      const b = searchLines[j].trim()
+      const maxLen = Math.max(a.length, b.length)
+      score += maxLen === 0 ? 1 : 1 - levenshtein(a, b) / maxLen
+    }
+    score /= windowSize
+    if (score > bestScore) {
+      bestScore = score
+      bestStart = i
+    }
+  }
+  if (bestStart === -1) return null
+  const block = contentLines.slice(bestStart, bestStart + windowSize).join("\n")
+  return block.length > 2000 ? block.slice(0, 2000) + "\n... (truncated)" : block
+}
+
 export const SimpleReplacer: Replacer = function* (_content, find) {
   yield find
 }
@@ -685,9 +720,12 @@ export function replace(content: string, oldString: string, newString: string, r
   }
 
   if (notFound) {
-    throw new Error(
-      "Could not find old_string in the file. It must match exactly, including whitespace, indentation, and line endings.",
-    )
+    const similar = findSimilarBlock(content, oldString)
+    let msg = "Could not find old_string in the file. It must match exactly, including whitespace, indentation, and line endings."
+    if (similar) {
+      msg += `\n\nThe closest matching block currently in the file is:\n\`\`\`\n${similar}\n\`\`\`\nThe file likely changed since you last read it (common for memory/.md files with concurrent writers such as checkpoint-writer). Re-read the file, then retry edit with the current content shown above.`
+    }
+    throw new Error(msg)
   }
   throw new Error("Found multiple matches for old_string. Provide more surrounding context to make the match unique.")
 }

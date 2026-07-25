@@ -9,6 +9,41 @@
 
 Our core development focus is the **TUI** (terminal UI) implementation in `packages/opencode/src/cli/cmd/tui/`. We do not currently provide support for Web or App interfaces. All operations should default to checking the TUI implementation first.
 
+## PDF 处理流程
+
+当用户上传 PDF 文件时，按以下顺序处理：
+
+1. 调用 `pdfparse_parse` 提取结构化内容（本地、秒级、免费）。不要对 PDF 使用 `read`（二进制）或 `bash pdftotext`（丢失表格结构）。
+2. 先检查 `is_encrypted`：若 true 则提示用户"PDF 加密无法解析"，终止。
+3. 阅读返回的 `pages[].hint`、`complexity_score`、`need_columns`、`action`（action 已算好路由，直接执行）：
+   - `action="zero_vlm"` → 直接用 `markdown` 字段，零 VLM 调用。
+   - `action="columns_skip_vlm"` → 用 `columns[]` 推理泳道结构，跳 VLM。
+   - `action="ocr_skip_vlm"` → 用 `ocr_text`（chi_sim 中文 OCR），跳 VLM。
+   - `action="single_vlm"` → 调 1 个 VLM：中文图调 `diagram-vision-kimi`，IT 图调 `diagram-vision-claude`。
+   - `action="doubao_single"` → 调 `diagram-vision-doubao`（draw>150 kimi 必败区，doubao 单发）。
+   - `action="cross_kimi_claude"` → **kimi+claude 并行交叉验证**（score≥0.7, draw≤150）：kimi 取 components + claude 取 flows/states，agent 聚合取并集/交集，不一致项放入 open_questions。
+   - `action="cross_doubao_claude"` → **doubao+claude 并行交叉验证**（score≥0.7, draw>150）：doubao 取 components + claude 取 flows/states，agent 聚合同上。
+   - `action="kimi_vlm"` → 调 `diagram-vision-kimi`（UI 截图/扫描流程图）。
+   - `hint="likely_flowchart"` 且 action 非 zero/columns → 先读 `columns[]` 判断图类型：含中文业务词→中文图，含英文技术词→IT 图（影响 single_vlm 选 kimi 还是 claude）。
+ 4. VLM 失败时按 fallback 链切换（MCP 内部自动处理重试+降级）：
+     - cross_doubao_claude / doubao_single：doubao→kimi(K2.7→K2.6)→claude
+     - cross_kimi_claude / single_vlm(中文) / kimi_vlm：kimi(K2.7→K2.6)→minimax→claude
+     - single_vlm(IT)：claude→kimi(K2.7→K2.6)→minimax
+  5. K2.6/claude/minimax/doubao 走内部 LLM 网关（免费，需内部鉴权）；K2.7 走内部 LLM 代理（Bearer 鉴权）。无需 Anthropic API key。内置重试（2次）+ 错误矩阵降级。
+ 6. 整合结果后进入代码生成。
+
+## Excel 处理流程
+
+当用户上传 Excel(xlsx/xls) 文件时，按以下顺序处理：
+
+1. 调用 `excelparse_parse` 提取结构化内容（本地 openpyxl，秒级，免费）。不要对 Excel 使用 `read`（二进制，会拒绝）或 `bash` 直接解析（丢失合并单元格结构）。
+2. `action="parse"`（默认）返回 `route` 字段决定后续：
+   - `route="full"`（小表，估算 < 200K tokens，占 GLM-5.2 1M 上下文 20%）→ 直接用 `markdown` 字段，1 轮搞定。合并单元格已向下填充，表头已识别。
+   - `route="recon"`（大表）→ 用 `sheets[]` 侦察报告（sheet 地图+列名+合并区域+估算 tokens）+ `sample_md` 样本，再按需调 `summary`/`filter`/`sample`。
+3. 聚合/筛选类问题（"统计/计数/找符合条件的"）：即使小表也优先用 `summary(by, agg)` 或 `filter(where)` 求精度，避免模型心算出错。代码精确执行零误差。
+4. 非常规分析（语义化接口覆盖不到的）：用 `Bash` + `python` + `openpyxl`，`recon` 报告已给足列名/合并区域等"地图"。
+5. excelparse MCP 走本地 python3 + openpyxl，无外部 API 调用，无费用。
+
 ## Style Guide
 
 ### General Principles
@@ -110,3 +145,9 @@ In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the re
 ## Type Checking
 
 - Always run `bun typecheck` from package directories (e.g., `packages/opencode`), never `tsc` directly.
+
+## Decision Discipline
+
+- Before non-trivial implementation, state assumptions explicitly. If multiple interpretations exist, present them — don't pick silently.
+- If a simpler approach exists, say so. Push back when warranted.
+- "Prefer automation" applies to execution, not to design decisions — when the approach itself is ambiguous, ask first.

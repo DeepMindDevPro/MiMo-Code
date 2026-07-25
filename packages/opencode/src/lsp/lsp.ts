@@ -133,8 +133,9 @@ type LocInput = { file: string; line: number; character: number }
 interface State {
   clients: LSPClient.Info[]
   servers: Record<string, LSPServer.Info>
-  broken: Set<string>
+  broken: Map<string, number>
   spawning: Map<string, Promise<LSPClient.Info | undefined>>
+  shuttingDown: boolean
 }
 
 export interface Interface {
@@ -216,12 +217,14 @@ export const layer = Layer.effect(
         const s: State = {
           clients: [],
           servers,
-          broken: new Set(),
+          broken: new Map(),
           spawning: new Map(),
+          shuttingDown: false,
         }
 
         yield* Effect.addFinalizer(() =>
           Effect.promise(async () => {
+            s.shuttingDown = true
             await Promise.all(s.clients.map((client) => client.shutdown()))
           }),
         )
@@ -229,6 +232,18 @@ export const layer = Layer.effect(
         return s
       }),
     )
+
+    const BROKEN_TTL_MS = 5 * 60 * 1000
+
+    function isBroken(s: State, key: string): boolean {
+      const ts = s.broken.get(key)
+      if (ts === undefined) return false
+      if (Date.now() - ts > BROKEN_TTL_MS) {
+        s.broken.delete(key)
+        return false
+      }
+      return true
+    }
 
     const getClients = Effect.fnUntraced(function* (file: string) {
       const ctx = yield* InstanceState.context
@@ -241,11 +256,11 @@ export const layer = Layer.effect(
           const handle = await server
             .spawn(root, ctx)
             .then((value) => {
-              if (!value) s.broken.add(key)
+              if (!value) s.broken.set(key, Date.now())
               return value
             })
             .catch((err) => {
-              s.broken.add(key)
+              s.broken.set(key, Date.now())
               log.error(`Failed to spawn LSP server ${server.id}`, { error: err })
               return undefined
             })
@@ -259,7 +274,7 @@ export const layer = Layer.effect(
             root,
             directory: ctx.directory,
           }).catch(async (err) => {
-            s.broken.add(key)
+            s.broken.set(key, Date.now())
             await Process.stop(handle.process)
             log.error(`Failed to initialize LSP client ${server.id}`, { error: err })
             return undefined
@@ -274,6 +289,20 @@ export const layer = Layer.effect(
           }
 
           s.clients.push(client)
+
+          if (handle.process.exitCode !== null) {
+            s.clients.splice(s.clients.indexOf(client), 1)
+            return undefined
+          }
+
+          handle.process.on("exit", (code) => {
+            if (s.shuttingDown) return
+            log.warn("LSP server process exited unexpectedly", { serverID: server.id, root, code })
+            const idx = s.clients.findIndex((c) => c.serverID === server.id && c.root === root)
+            if (idx >= 0) s.clients.splice(idx, 1)
+            Bus.publish(Event.Updated, {})
+          })
+
           return client
         }
 
@@ -282,7 +311,7 @@ export const layer = Layer.effect(
 
           const root = await server.root(file, ctx)
           if (!root) continue
-          if (s.broken.has(root + server.id)) continue
+          if (isBroken(s, root + server.id)) continue
 
           const match = s.clients.find((x) => x.root === root && x.serverID === server.id)
           if (match) {
@@ -370,7 +399,7 @@ export const layer = Layer.effect(
           if (server.extensions.length && !server.extensions.includes(extension)) continue
           const root = await server.root(file, ctx)
           if (!root) continue
-          if (s.broken.has(root + server.id)) continue
+          if (isBroken(s, root + server.id)) continue
           return true
         }
         return false

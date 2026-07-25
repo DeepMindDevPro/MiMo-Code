@@ -137,7 +137,7 @@ export async function create(input: { serverID: string; server: LSPServer.Handle
         },
       },
     }),
-    45_000,
+    30_000,
   ).catch((err) => {
     l.error("initialize error", { error: err })
     throw new InitializeError(

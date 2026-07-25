@@ -230,6 +230,14 @@ export const ReadTool = Tool.define(
       }
 
       if (isBinaryFile(filepath, sample)) {
+        const ext = path.extname(filepath).toLowerCase()
+        if (ext === ".xlsx" || ext === ".xls") {
+          return yield* Effect.fail(
+            new Error(
+              `Excel 文件请用 excelparse_parse 工具解析（保留合并单元格结构，read 工具不处理二进制）。调用: excelparse_parse(path="${filepath}")`,
+            ),
+          )
+        }
         return yield* Effect.fail(new Error(`Cannot read binary file: ${filepath}`))
       }
 

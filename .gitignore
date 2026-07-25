@@ -83,3 +83,10 @@ diagram-vision-mcp/
 # Internal analysis docs
 packages/opencode/cross-validate-*.md
 packages/opencode/vision-vs-direct-compare.md
+
+# Local MCP servers (not for upstream)
+excelparse-mcp/
+pdfparse-mcp/
+
+# Playwright MCP page snapshots
+.playwright-mcp/

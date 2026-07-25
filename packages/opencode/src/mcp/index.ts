@@ -6,7 +6,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js"
 import {
   CallToolResultSchema,
+  ElicitRequestSchema,
   type Tool as MCPToolDef,
+  ListRootsRequestSchema,
   ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js"
 import { Config } from "../config"
@@ -327,7 +329,7 @@ export const layer = Layer.effect(
         (t) =>
           Effect.tryPromise({
             try: () => {
-              const client = new Client({ name: "mimocode", version: InstallationVersion })
+              const client = new Client({ name: "mimicode", version: InstallationVersion }, { capabilities: { roots: {}, elicitation: {} } })
               return withTimeout(client.connect(t), timeout).then(() => client)
             },
             catch: (e) => (e instanceof Error ? e : new Error(String(e))),
@@ -541,6 +543,11 @@ export const layer = Layer.effect(
         s.defs[name] = listed
         await bridge.promise(bus.publish(ToolsChanged, { server: name }).pipe(Effect.ignore))
       })
+
+      client.setRequestHandler(ListRootsRequestSchema, async () => ({
+        roots: [{ uri: `file://${process.cwd()}` }],
+      }))
+      client.setRequestHandler(ElicitRequestSchema, async () => ({ action: "cancel" as const }))
 
       const transport = client.transport
       if (transport instanceof StdioClientTransport) {
@@ -873,7 +880,7 @@ export const layer = Layer.effect(
 
       return yield* Effect.tryPromise({
         try: () => {
-          const client = new Client({ name: "mimocode", version: InstallationVersion })
+          const client = new Client({ name: "mimicode", version: InstallationVersion }, { capabilities: { roots: {}, elicitation: {} } })
           return client
             .connect(transport)
             .then(() => ({ authorizationUrl: "", oauthState, client }) satisfies AuthResult)
