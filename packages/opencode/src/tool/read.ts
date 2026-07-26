@@ -285,6 +285,9 @@ export const ReadTool = Tool.define(
     return {
       description: DESCRIPTION,
       parameters,
+      // §7.6: read-only tool — classifier skips (returns null). No security relevance.
+      isReadOnly: () => true,
+      toClassifierInput: () => null,
       execute: (params: z.infer<typeof parameters>, ctx: Tool.Context) => run(params, ctx).pipe(Effect.orDie),
     }
   }),

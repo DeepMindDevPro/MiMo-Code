@@ -4,8 +4,8 @@ import { ConfigPermission } from "@/config/permission"
 import type { Info as ClassifierCfg } from "@/config/classifier"
 import { spawnRef } from "@/actor/spawn-ref"
 import { SessionID } from "@/session/schema"
-import { getPermissionMode } from "./mode"
 import type { Rule } from "./index"
+import { fromConfig } from "./index"
 
 // §7.1 — ClassifierService: 2-stage XML classifier driven by GLM-5.2 via dual
 // system agents (classifier-fast / classifier-thinking, 〇-L D1). Path C: the
@@ -186,12 +186,17 @@ export function classify(input: ClassifierInput): Effect.Effect<ClassifierResult
   return Effect.gen(function* () {
     const ctx0 = yield* Effect.context()
     const cfgOpt = Context.getOption(ctx0, Config.Service)
-    let classifierCfg: ClassifierCfg | undefined
-    if (Option.isSome(cfgOpt)) {
-      const perm = (yield* cfgOpt.value.get()).permission
-      classifierCfg = ConfigPermission.classifierConfig(perm)
-    }
-    const lim = {
+  let classifierCfg: ClassifierCfg | undefined
+  let allowRules: Rule[] = []
+  if (Option.isSome(cfgOpt)) {
+    const perm = (yield* cfgOpt.value.get()).permission
+    classifierCfg = ConfigPermission.classifierConfig(perm)
+    // §7.4: derive allow/deny sections from the config ruleset so the classifier
+    // has rule context (was a "" stub — classifier operated blind).
+    allowRules = fromConfig(perm)
+  }
+  const { allow, deny } = rulesToPromptSections(allowRules)
+  const lim = {
       maxConsecutive: classifierCfg?.maxConsecutiveDenials ?? DEFAULT_LIMITS.maxConsecutive,
       maxTotal: classifierCfg?.maxTotalDenials ?? DEFAULT_LIMITS.maxTotal,
     }
@@ -202,9 +207,7 @@ export function classify(input: ClassifierInput): Effect.Effect<ClassifierResult
         unavailable: true,
       }
     }
-    // ruleset for prompt (allow/deny sections) — read from config permission map
-    const allow = ""
-    const deny = ""
+    // allow/deny derived from config ruleset above (§7.4) — passed to classifyOnce
 
     const stage1: ClassifierResult = yield* classifyOnce(input, 1, allow, deny)
     if (stage1.unavailable) return stage1

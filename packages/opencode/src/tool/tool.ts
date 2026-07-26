@@ -145,15 +145,35 @@ function wrap<Parameters extends z.ZodType, Result extends Metadata>(
               ? yield* toolInfo.safetyCheck(args, ctx)
               : { dangerous: false }
             if (!safety.dangerous) {
-              const ctx0 = yield* Effect.context()
-              const classifierOpt = Context.getOption(ctx0, ClassifierService)
-              if (Option.isSome(classifierOpt)) {
-                // transcript projection: minimal (toolInput is the primary signal;
-                // full transcript extraction deferred — message-v2 part typing varies)
-                const transcript: import("../permission/classifier").TranscriptEntry[] = []
+              // §7.6: toClassifierInput returning null → safe-tool whitelist, skip classifier
+              // (fall through to normal execute+truncate path below)
+              const projected = toolInfo.toClassifierInput ? toolInfo.toClassifierInput(args) : args
+              if (projected !== null) {
+                const ctx0 = yield* Effect.context()
+                const classifierOpt = Context.getOption(ctx0, ClassifierService)
+                if (Option.isSome(classifierOpt)) {
+                // §7.5 transcript: build from ctx.messages. CRITICAL injection
+                // defense — assistant TEXT is excluded (can be crafted to influence
+                // the classifier); only tool_use survives. user text included.
+                const transcript: import("../permission/classifier").TranscriptEntry[] = ctx.messages.map((m) => {
+                  const role = m.info.role
+                  if (role === "user") {
+                    const text = m.parts.filter((p) => p.type === "text").map((p) => (p as { text: string }).text).join("\n")
+                    return { role: "user" as const, content: text ? [{ type: "text" as const, text }] : [] }
+                  }
+                  // assistant: only tool_use parts (exclude text — injection vector)
+                  const toolParts = m.parts.filter((p) => p.type === "tool") as Array<{
+                    tool: string
+                    state: { input?: unknown; status: string }
+                  }>
+                  return {
+                    role: "assistant" as const,
+                    content: toolParts.map((p) => ({ type: "tool_use" as const, tool: p.tool, input: p.state?.input })),
+                  }
+                }).filter((e) => e.content.length > 0)
                 const verdict = yield* classifierOpt.value.classify({
                   tool: id,
-                  toolInput: toolInfo.toClassifierInput ? toolInfo.toClassifierInput(args) : args,
+                  toolInput: projected,
                   transcript,
                   mode: "both",
                   sessionID: ctx.sessionID,
@@ -169,6 +189,7 @@ function wrap<Parameters extends z.ZodType, Result extends Metadata>(
                   )
                 }
                 // unavailable + fail-open: fall through to original execute (human ask)
+                }
               }
             }
           }

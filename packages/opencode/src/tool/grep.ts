@@ -18,6 +18,9 @@ export const GrepTool = Tool.define(
 
     return {
       description: DESCRIPTION,
+      // §7.6: read-only — classifier skips.
+      isReadOnly: () => true,
+      toClassifierInput: () => null,
       parameters: z.object({
         pattern: z.string().describe("The regex pattern to search for in file contents"),
         path: z.string().optional().describe("The directory to search in. Defaults to the current working directory."),

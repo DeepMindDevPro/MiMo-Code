@@ -18,6 +18,9 @@ export const GlobTool = Tool.define(
 
     return {
       description: DESCRIPTION,
+      // §7.6: read-only — classifier skips.
+      isReadOnly: () => true,
+      toClassifierInput: () => null,
       parameters: z.object({
         pattern: z.string().describe("The glob pattern to match files against"),
         path: z
