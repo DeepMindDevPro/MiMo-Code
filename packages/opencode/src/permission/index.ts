@@ -477,9 +477,12 @@ export const autoApprove = Effect.fn("Permission.autoApprove")(
     const current = Context.getOption(ctx0, AutoApprovedRules).pipe(
       Option.getOrElse(() => [] as ReadonlyArray<Rule>),
     )
-    // Audit: auto-allow is visible, not silent (K4 Event.AutoAllowed).
-    const bus = yield* Bus.Service
-    yield* bus.publish(Event.AutoAllowed, { tool, sessionID })
+    // Audit: auto-allow is visible, not silent (K4 Event.AutoAllowed). Path C:
+    // bus via Effect.context+getOption (R=never, so autoApprove stays R=never).
+    const busOpt = Context.getOption(ctx0, Bus.Service)
+    if (Option.isSome(busOpt)) {
+      yield* busOpt.value.publish(Event.AutoAllowed, { tool, sessionID })
+    }
     return yield* body.pipe(Effect.provideService(AutoApprovedRules, [...current, tempRule]))
   },
 )

@@ -1,7 +1,11 @@
 import z from "zod"
-import { Effect } from "effect"
+import { Effect, Context, Option } from "effect"
 import type { MessageV2 } from "../session/message-v2"
-import type { Permission } from "../permission"
+import { Permission } from "../permission"
+import { autoApprove } from "../permission"
+import { ClassifierService } from "../permission/classifier"
+import { getPermissionMode } from "../permission/mode"
+import { SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
 import type { SessionID, MessageID } from "../session/schema"
 import * as Truncate from "./truncate"
 import { RecoverableError } from "./recoverable"
@@ -129,6 +133,46 @@ function wrap<Parameters extends z.ZodType, Result extends Metadata>(
               return new RecoverableError(validationErrorMessage(id, error), { cause: error })
             },
           })
+
+          // 〇-I path C: auto-mode classifier interception (safetyCheck mirror).
+          // dangerous → original execute (its ctx.ask carries safetyCheck, bypass-
+          // immune). non-dangerous + auto → classifier; allow → autoApprove skips
+          // ask; deny → fail-closed. All reads via Effect.context (R=never).
+          const mode = yield* getPermissionMode(ctx.sessionID)
+          const isSystemAgent = SYSTEM_SPAWNED_AGENT_TYPES.has(ctx.agent)
+          if (mode === "auto" && !isSystemAgent) {
+            const safety = toolInfo.safetyCheck
+              ? yield* toolInfo.safetyCheck(args, ctx)
+              : { dangerous: false }
+            if (!safety.dangerous) {
+              const ctx0 = yield* Effect.context()
+              const classifierOpt = Context.getOption(ctx0, ClassifierService)
+              if (Option.isSome(classifierOpt)) {
+                // transcript projection: minimal (toolInput is the primary signal;
+                // full transcript extraction deferred — message-v2 part typing varies)
+                const transcript: import("../permission/classifier").TranscriptEntry[] = []
+                const verdict = yield* classifierOpt.value.classify({
+                  tool: id,
+                  toolInput: toolInfo.toClassifierInput ? toolInfo.toClassifierInput(args) : args,
+                  transcript,
+                  mode: "both",
+                  sessionID: ctx.sessionID,
+                })
+                if (verdict.verdict === "allow" && !verdict.unavailable) {
+                  // autoApprove scopes execute under a temp allow rule (skips ctx.ask)
+                  return yield* autoApprove(id, ctx.sessionID, execute(args, ctx))
+                }
+                if (!verdict.unavailable) {
+                  // classifier deny — fail-closed via die (keeps E=never)
+                  return yield* Effect.die(
+                    new Permission.DeniedError({ ruleset: [] }),
+                  )
+                }
+                // unavailable + fail-open: fall through to original execute (human ask)
+              }
+            }
+          }
+
           const result = yield* execute(args, ctx)
           if (result.metadata.truncated !== undefined) {
             return result

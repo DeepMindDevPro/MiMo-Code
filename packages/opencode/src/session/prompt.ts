@@ -9,6 +9,9 @@ import { SessionRevert } from "./revert"
 import * as Session from "./session"
 import { Agent } from "../agent/agent"
 import { SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
+import { ClassifierService } from "@/permission/classifier"
+import { getPermissionMode } from "@/permission/mode"
+import { autoApprove } from "@/permission"
 import { Provider } from "../provider"
 import { ModelID, ProviderID } from "../provider/schema"
 import { type Tool as AITool, type ModelMessage, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
@@ -843,6 +846,32 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   })
                   .pipe(Effect.ignore)
                 return cancelResult
+              }
+              // 〇-M: MCP auto-mode classifier (path C, mirrors Tool.wrap). MCP has no
+              // safetyCheck hook (no file paths), so classifier runs directly. allow →
+              // autoApprove scopes execute (skips ctx.ask); deny → fail-closed.
+              const mcpMode = yield* getPermissionMode(ctx.sessionID)
+              const mcpIsSystem = SYSTEM_SPAWNED_AGENT_TYPES.has(ctx.agent)
+              if (mcpMode === "auto" && !mcpIsSystem) {
+                const ctx0 = yield* Effect.context()
+                const classifierOpt = Context.getOption(ctx0, ClassifierService)
+                if (Option.isSome(classifierOpt)) {
+                  const verdict = yield* classifierOpt.value.classify({
+                    tool: key,
+                    toolInput: mcpBeforeOutput.args,
+                    transcript: [],
+                    mode: "both",
+                    sessionID: ctx.sessionID,
+                  })
+                  if (verdict.verdict === "allow" && !verdict.unavailable) {
+                    const autoResult = yield* autoApprove(key, ctx.sessionID, Effect.promise(() => execute(mcpBeforeOutput.args, opts)))
+                    return autoResult
+                  }
+                  if (!verdict.unavailable) {
+                    throw new Permission.DeniedError({ ruleset: [] })
+                  }
+                  // unavailable + fail-open: fall through to ctx.ask below
+                }
               }
               yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
               const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.promise(() =>
