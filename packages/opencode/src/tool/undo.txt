@@ -1,0 +1,36 @@
+Undo file changes made by previous agent steps, using the project's shadow-git
+snapshot system. Every agent step already records a filesystem snapshot before
+it runs, so you can roll back file changes to any prior step without committing.
+
+This tool operates on the CURRENT session's history. It does NOT touch git —
+it restores files to their pre-change state inside the worktree.
+
+## operation.action
+
+- "list": Enumerate undo targets in this session (assistant steps that changed
+  files). Returns each target's messageID, time, and the files it touched, most
+  recent first. Reverting a target undoes THAT step's file changes AND every
+  later step's changes (matching the project's revert semantics).
+
+- "revert": Roll back file changes. Provide `messageID` (and optionally
+  `partID` for a finer-grained rollback within a message). Collects all file
+  patches from that point onward and checks each affected file out to its
+  pre-change snapshot state. Returns the list of reverted files.
+
+## When to use
+
+- After a bad edit/multiedit/write that broke the build or tests: revert to the
+  step before the damage, then retry with a different approach.
+- After a series of changes went the wrong direction: revert to the last known
+  good step.
+- Do NOT use this for git operations (use bash `git` for that). This tool only
+  reverts in-worktree file state recorded by the snapshot system.
+
+## Notes
+
+- Revert is file-state only; it does not delete the conversation messages that
+  described the changes. The history remains, but the files on disk are restored.
+- One-directional in v1: there is no tool-level "unrevert". The user can still
+  unrevert via the TUI/HTTP revert UI if a session-level revert was registered.
+- If no snapshots exist (e.g. snapshot disabled in config, or non-git project),
+  list returns empty and revert errors with a clear message.

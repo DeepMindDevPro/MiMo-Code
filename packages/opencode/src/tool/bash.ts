@@ -25,6 +25,7 @@ import { Effect, Stream } from "effect"
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import * as BashInteractive from "./bash-interactive"
+import { spawnBackground } from "./bash-background"
 
 // §4.4 shouldSandbox: exclude commands that break under sandbox-exec
 // (setuid/tty/socket-bound). Default-allow everything else. Synchronous — runs
@@ -83,6 +84,12 @@ const Parameters = z.object({
     .string()
     .describe(
       "Clear, concise description of what this command does in 5-10 words. Examples:\nInput: ls\nOutput: Lists files in current directory\n\nInput: git status\nOutput: Shows working tree status\n\nInput: npm install\nOutput: Installs package dependencies\n\nInput: mkdir foo\nOutput: Creates directory 'foo'",
+    ),
+  background: z
+    .boolean()
+    .optional()
+    .describe(
+      "Set to true to run the command in the background and return immediately with a process id. The command's stdout+stderr stream to a temp log file. Use the BashOutput tool (id) to poll new output and BashKill (id) to stop it. Use this for long-running processes (dev servers, watchers, builds) that must keep running while you do other work. Default false (blocking, like normal).",
     ),
 })
 
@@ -720,6 +727,39 @@ export const BashTool = Tool.define(
               let commandToRun = params.command
               if (sandbox.isEnabled() && shouldSandbox(params.command)) {
                 commandToRun = yield* sandbox.wrapWithSandbox(params.command, { shell: name }).pipe(Effect.orDie)
+              }
+
+              if (params.background) {
+                const env = yield* shellEnv(ctx, cwd)
+                const { id, outputPath } = spawnBackground({
+                  command: commandToRun,
+                  description: params.description,
+                  cwd,
+                  env,
+                  shell,
+                })
+                yield* ctx.metadata({
+                  metadata: {
+                    output: `(background process ${id} started)`,
+                    description: params.description,
+                    bg: true,
+                    bgID: id,
+                    outputPath,
+                  },
+                })
+                return {
+                  title: params.description,
+                  metadata: {
+                    output: `(background process ${id} started)`,
+                    exit: null,
+                    description: params.description,
+                    truncated: false,
+                    bg: true,
+                    bgID: id,
+                    outputPath,
+                  },
+                  output: `Background process started.\nid: ${id}\noutput log: ${outputPath}\n\nPoll output with the BashOutput tool (id: ${id}). Stop with the BashKill tool (id: ${id}). Use id="list" on BashOutput to enumerate all background processes.`,
+                }
               }
 
               return yield* run(

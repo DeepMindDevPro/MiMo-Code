@@ -62,24 +62,35 @@ export const WebSearchTool = Tool.define(
           const model = (ctx.extra as { model?: Provider.Model })?.model
           const timeout = params.timeout === undefined ? undefined : Math.min(params.timeout * 1000, MAX_TIMEOUT)
 
-          const result =
-            model?.providerID === "xiaomi"
-              ? yield* Effect.catchCause(
-                  Effect.gen(function* () {
-                    const info = yield* auth.get("xiaomi")
-                    if (!info || info.type !== "api") return undefined
-                    return yield* MimoWebsearch.call(
-                      http,
-                      model.api.url,
-                      info.key,
-                      params.query,
-                      "mimo-v2.5",
-                      timeout ?? "30 seconds",
-                    )
-                  }),
-                  () => Effect.succeed(undefined),
-                )
-              : yield* McpExa.call(
+          // Backend selection by available credentials, not by main-model provider.
+          // 1. xiaomi auth configured -> free mimo websearch backend (works for ANY
+          //    main model, so glm52/jd-glm-5.2 users with a xiaomi key get search).
+          // 2. else EXA_API_KEY set -> Exa with keyed access.
+          // 3. else -> undefined -> WEBFETCH_FALLBACK hint (no anonymous Exa call,
+          //    which would just time out and waste a turn).
+          const xiaomiInfo = yield* Effect.catchCause(
+            Effect.gen(function* () {
+              const info = yield* auth.get("xiaomi")
+              if (!info || info.type !== "api") return undefined
+              return info
+            }),
+            () => Effect.succeed(undefined),
+          )
+
+          const result = xiaomiInfo
+            ? yield* Effect.catchCause(
+                MimoWebsearch.call(
+                  http,
+                  model?.providerID === "xiaomi" ? model.api.url : "",
+                  xiaomiInfo.key,
+                  params.query,
+                  "mimo-v2.5",
+                  timeout ?? "30 seconds",
+                ),
+                () => Effect.succeed(undefined),
+              )
+            : process.env.EXA_API_KEY
+              ? yield* McpExa.call(
                   http,
                   "web_search_exa",
                   McpExa.SearchArgs,
@@ -92,6 +103,7 @@ export const WebSearchTool = Tool.define(
                   },
                   timeout ?? "25 seconds",
                 )
+              : undefined
 
           return {
             output: result ?? WEBFETCH_FALLBACK,

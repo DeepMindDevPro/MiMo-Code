@@ -1,0 +1,13 @@
+Stop a background bash process started via the bash tool with `background: true`.
+
+Parameters:
+- id (required): the background process id returned by the bash tool. Use
+  id="list" on the BashOutput tool to enumerate ids if you lost one.
+
+Sends SIGTERM, then SIGKILL after a 3-second grace period. Returns whether the
+process was killed, was already done, or could not be killed. After kill, the
+final buffered output is still readable via BashOutput (status becomes "killed").
+
+Use this to clean up dev servers, watchers, or any long-running process once you
+no longer need it — orphaned background processes are killed on agent process
+exit, but explicit kill is cleaner.

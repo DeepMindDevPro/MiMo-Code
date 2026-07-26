@@ -39,21 +39,28 @@ export const CodeSearchTool = Tool.define(
             },
           })
 
-          const result = yield* McpExa.call(
-            http,
-            "get_code_context_exa",
-            McpExa.CodeArgs,
-            {
-              query: params.query,
-              tokensNum: params.tokensNum || 5000,
-            },
-            "30 seconds",
-          )
+          // Exa is the only codesearch backend. Anonymous calls to the Exa MCP
+          // endpoint time out, so gate on EXA_API_KEY to fail fast with a clear
+          // hint instead of wasting a turn on a 30s timeout.
+          const result = process.env.EXA_API_KEY
+            ? yield* McpExa.call(
+                http,
+                "get_code_context_exa",
+                McpExa.CodeArgs,
+                {
+                  query: params.query,
+                  tokensNum: params.tokensNum || 5000,
+                },
+                "30 seconds",
+              )
+            : undefined
 
           return {
             output:
               result ??
-              "No code snippets or documentation found. Please try a different query, be more specific about the library or programming concept, or check the spelling of framework names.",
+              (process.env.EXA_API_KEY
+                ? "No code snippets or documentation found. Please try a different query, be more specific about the library or programming concept, or check the spelling of framework names."
+                : "Code search unavailable: set the EXA_API_KEY environment variable to enable Exa-based code search. Alternatively, use `webfetch` with a relevant documentation URL, or `grep`/`glob` to search the local codebase."),
             title: `Code search: ${params.query}`,
             metadata: {},
           }

@@ -1,0 +1,24 @@
+Retrieve new output from a background bash process started via the bash tool with
+`background: true`. Each call returns only the output produced SINCE the last poll
+for that id (the read offset advances per id). Use this to monitor long-running
+processes (dev servers, test watchers, builds) without blocking the agent loop.
+
+Parameters:
+- id (required): the background process id returned by the bash tool.
+- wait (optional, default false): if true, block until new output arrives or the
+  process exits or the timeout elapses. If false, return immediately with
+  whatever new output is available (may be empty).
+- timeout (optional, default 30000 ms): max time to wait when wait=true. Capped
+  at 120000 ms.
+
+Returns: the new output text, the process status (running | exited | killed),
+the exit code (null while running), and a done flag.
+
+Typical workflow:
+1. bash { command: "npm run dev", background: true } -> returns id "ab12cd34"
+2. BashOutput { id: "ab12cd34", wait: true, timeout: 10000 } -> streams server logs
+3. BashOutput { id: "ab12cd34" } -> quick non-blocking check
+4. BashKill { id: "ab12cd34" } -> stop the server when done
+
+If the id is unknown, returns an error message. If the process already exited,
+returns the final output and exit code.

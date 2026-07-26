@@ -31,6 +31,9 @@ import { LspTool } from "./lsp"
 import * as Truncate from "./truncate"
 import { ApplyPatchTool } from "./apply_patch"
 import { ChangeDirectoryTool } from "./change-directory"
+import { UndoTool } from "./undo"
+import { BashOutputTool } from "./bash-output"
+import { BashKillTool } from "./bash-kill"
 import { Glob } from "@mimo-ai/shared/util/glob"
 import path from "path"
 import { pathToFileURL } from "url"
@@ -56,6 +59,7 @@ import { Team } from "@/team"
 import { Memory } from "@/memory"
 import { History } from "@/history"
 import { SessionCheckpoint } from "@/session/checkpoint"
+import { Snapshot } from "@/snapshot"
 import { TaskRegistry } from "@/task/registry"
 import { Auth } from "@/auth"
 import { shellWrap } from "./shell-wrap"
@@ -138,6 +142,9 @@ export const layer = Layer.effect(
     const greptool = yield* GrepTool
     const patchtool = yield* ApplyPatchTool
     const changedirtool = yield* ChangeDirectoryTool
+    const undotool = yield* UndoTool
+    const bashoutputtool = yield* BashOutputTool
+    const bashkilltool = yield* BashKillTool
     const skilltool = yield* SkillTool
     const historytool = yield* HistoryTool
     const memorytool = yield* MemoryTool
@@ -222,6 +229,9 @@ export const layer = Layer.effect(
           skill: Tool.init(skilltool),
           patch: Tool.init(patchtool),
           changedir: Tool.init(changedirtool),
+          undo: Tool.init(undotool),
+          bashoutput: Tool.init(bashoutputtool),
+          bashkill: Tool.init(bashkilltool),
           question: Tool.init(question),
           lsp: Tool.init(lsptool),
           planexit: Tool.init(planexit),
@@ -251,6 +261,9 @@ export const layer = Layer.effect(
             tool.skill,
             tool.patch,
             tool.changedir,
+            tool.undo,
+            tool.bashoutput,
+            tool.bashkill,
             ...(Flag.MIMOCODE_EXPERIMENTAL_LSP_TOOL ? [tool.lsp] : []),
             tool.planexit,
             tool.planenter,
@@ -318,17 +331,6 @@ export const layer = Layer.effect(
 
     const tools: Interface["tools"] = Effect.fn("ToolRegistry.tools")(function* (input) {
       let filtered = (yield* all()).filter((tool) => {
-        if (tool.id === CodeSearchTool.id || tool.id === WebSearchTool.id) {
-          if (tool.id === WebSearchTool.id) {
-            return (
-              input.providerID === ProviderID.opencode ||
-              input.providerID === "xiaomi" ||
-              Flag.MIMOCODE_ENABLE_EXA
-            )
-          }
-          return input.providerID === ProviderID.opencode || Flag.MIMOCODE_ENABLE_EXA
-        }
-
         const usePatch =
           input.modelID.includes("gpt-") && !input.modelID.includes("oss") && !input.modelID.includes("gpt-4")
         if (tool.id === ApplyPatchTool.id) return usePatch
@@ -423,6 +425,7 @@ export const defaultLayer = Layer.suspend(() =>
         SessionCheckpoint.defaultLayer,
         TaskRegistry.defaultLayer,
         Auth.defaultLayer,
+        Snapshot.defaultLayer,
       ),
     ),
   ),
