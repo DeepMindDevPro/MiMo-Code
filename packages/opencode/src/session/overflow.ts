@@ -5,6 +5,17 @@ import type { MessageV2 } from "./message-v2"
 
 const COMPACTION_BUFFER = 20_000
 
+// GPT-5.5 reserved buffer scales with reasoning effort: higher effort ⇒ more
+// (invisible) reasoning tokens ⇒ larger compaction reserve. The env var name
+// MUST match the one injected in provider.ts's gpt55 strip block (tension B).
+const GPT55_RESERVED_BY_EFFORT: Record<string, number> = {
+  low: 12_000,
+  medium: 24_000,
+  high: 32_000,
+  xhigh: 48_000,
+  max: 64_000,
+}
+
 // Cap the output reservation so models with large output windows (e.g. 32K, 64K)
 // don't strangle the usable input window. 20K covers >99.99% of compaction
 // summary outputs based on production telemetry of summary token counts.
@@ -18,8 +29,13 @@ export function usable(input: { cfg: Config.Info; model: Provider.Model }) {
   if (context === 0) return 0
 
   const maxOutput = ProviderTransform.maxOutputTokens(input.model)
+  const effortRaw = process.env.GPT55_REASONING_EFFORT
+  const effort = (effortRaw ?? "high") as keyof typeof GPT55_RESERVED_BY_EFFORT
   const reserved =
-    input.cfg.compaction?.reserved ?? Math.min(COMPACTION_BUFFER, maxOutput)
+    input.cfg.compaction?.reserved ??
+    (input.model.providerID === "gpt55"
+      ? (GPT55_RESERVED_BY_EFFORT[effort] ?? 32_000)
+      : Math.min(COMPACTION_BUFFER, maxOutput))
   const outputReserve = maxOutput > LARGE_OUTPUT_THRESHOLD ? maxOutput : Math.min(maxOutput, OUTPUT_CAP_MIN)
 
   return input.model.limit.input

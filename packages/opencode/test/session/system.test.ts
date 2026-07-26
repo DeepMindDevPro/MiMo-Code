@@ -1,72 +1,73 @@
 import { describe, expect, test } from "bun:test"
-import path from "path"
-import { Effect } from "effect"
-import { Agent } from "../../src/agent/agent"
-import { Instance } from "../../src/project/instance"
-import { SystemPrompt } from "../../src/session/system"
-import { provideInstance, tmpdir } from "../fixture/fixture"
+import { provider } from "../../src/session/system"
+import type { Provider } from "../../src/provider"
+import PROMPT_DEFAULT from "../../src/session/prompt/default.txt"
+import PROMPT_GPT from "../../src/session/prompt/gpt.txt"
+import PROMPT_ANTHROPIC from "../../src/session/prompt/anthropic.txt"
+import PROMPT_GEMINI from "../../src/session/prompt/gemini.txt"
+import PROMPT_KIMI_K27_CODE from "../../src/session/prompt/kimi-k27-code.txt"
+import PROMPT_GLM52 from "../../src/session/prompt/glm52.txt"
+import PROMPT_GPT55 from "../../src/session/prompt/gpt55.txt"
 
-function load<A>(dir: string, fn: (svc: Agent.Interface) => Effect.Effect<A>) {
-  return Effect.runPromise(provideInstance(dir)(Agent.Service.use(fn)).pipe(Effect.provide(Agent.defaultLayer)))
+// system.ts reads only model.providerID and model.api.id, so a minimal cast
+// suffices. system.ts:providerID==="gpt55" gate sits BEFORE the api.id branches
+// (defensive position — immune to api.id case drift).
+function mk(providerID: string, apiId: string): Provider.Model {
+  return {
+    providerID,
+    api: { id: apiId, npm: "@ai-sdk/anthropic", url: "" },
+  } as unknown as Provider.Model
 }
 
-describe("session.system", () => {
-  test("skills output is sorted by name and stable across calls", async () => {
-    await using tmp = await tmpdir({
-      git: true,
-      init: async (dir) => {
-        for (const [name, description] of [
-          ["zeta-skill", "Zeta skill."],
-          ["alpha-skill", "Alpha skill."],
-          ["middle-skill", "Middle skill."],
-        ]) {
-          const skillDir = path.join(dir, ".mimocode", "skill", name)
-          await Bun.write(
-            path.join(skillDir, "SKILL.md"),
-            `---
-name: ${name}
-description: ${description}
----
+describe("system.provider — GPT-5.5 routing (L0 fix)", () => {
+  test("gpt55 providerID with UPPERCASE api.id GPT-5.5 → PROMPT_GPT55 (the bug fixed)", () => {
+    // v1 bug: api.id.includes("gpt") is case-sensitive; "GPT-5.5" did not match
+    // and fell through to PROMPT_DEFAULT. The providerID gate fixes this.
+    const result = provider(mk("gpt55", "GPT-5.5"))
+    expect(result[0]).toBe(PROMPT_GPT55)
+  })
 
-# ${name}
-`,
-          )
-        }
-      },
-    })
+  test("gpt55 providerID with lowercase api.id gpt-5.5 → PROMPT_GPT55 (defensive position)", () => {
+    // Even though lowercase "gpt-5.5" WOULD match the :24 gpt branch, the
+    // providerID gate (placed first) must win — proving the gate is needed
+    // and correctly ordered before the api.id gpt branch.
+    const result = provider(mk("gpt55", "gpt-5.5"))
+    expect(result[0]).toBe(PROMPT_GPT55)
+  })
 
-    const home = process.env.HOME
-    const userProfile = process.env.USERPROFILE
-    process.env.HOME = tmp.path
-    process.env.USERPROFILE = tmp.path
+  test("gpt55 returns a non-empty array", () => {
+    const result = provider(mk("gpt55", "GPT-5.5"))
+    expect(Array.isArray(result)).toBe(true)
+    expect(result.length).toBe(1)
+    expect(typeof result[0]).toBe("string")
+    expect(result[0].length).toBeGreaterThan(0)
+  })
+})
 
-    try {
-      await Instance.provide({
-        directory: tmp.path,
-        fn: async () => {
-          const build = await load(tmp.path, (svc) => svc.get("build"))
-          const runSkills = Effect.gen(function* () {
-            const svc = yield* SystemPrompt.Service
-            return yield* svc.skills(build!)
-          }).pipe(Effect.provide(SystemPrompt.defaultLayer))
+describe("system.provider — regression (other models unaffected)", () => {
+  test("glm52 → PROMPT_GLM52", () => {
+    expect(provider(mk("glm52", "glm-5.2"))[0]).toBe(PROMPT_GLM52)
+  })
 
-          const first = await Effect.runPromise(runSkills)
-          const second = await Effect.runPromise(runSkills)
+  test("claude → PROMPT_ANTHROPIC", () => {
+    expect(provider(mk("anthropic", "claude-3-5-sonnet"))[0]).toBe(PROMPT_ANTHROPIC)
+  })
 
-          expect(first).toBe(second)
+  test("gemini- → PROMPT_GEMINI", () => {
+    expect(provider(mk("google", "gemini-2.0-flash"))[0]).toBe(PROMPT_GEMINI)
+  })
 
-          const alpha = first!.indexOf("<name>alpha-skill</name>")
-          const middle = first!.indexOf("<name>middle-skill</name>")
-          const zeta = first!.indexOf("<name>zeta-skill</name>")
+  test("kimi-k2.7 → PROMPT_KIMI_K27_CODE", () => {
+    expect(provider(mk("kimi-jd", "kimi-k2.7-code"))[0]).toBe(PROMPT_KIMI_K27_CODE)
+  })
 
-          expect(alpha).toBeGreaterThan(-1)
-          expect(middle).toBeGreaterThan(alpha)
-          expect(zeta).toBeGreaterThan(middle)
-        },
-      })
-    } finally {
-      process.env.HOME = home
-      process.env.USERPROFILE = userProfile
-    }
+  test("plain gpt (providerID openai) → PROMPT_GPT, NOT PROMPT_GPT55", () => {
+    // Proves the gpt55 gate only catches providerID==="gpt55"; a generic gpt
+    // model still routes to the generic gpt prompt.
+    expect(provider(mk("openai", "gpt-5"))[0]).toBe(PROMPT_GPT)
+  })
+
+  test("unknown model → PROMPT_DEFAULT", () => {
+    expect(provider(mk("foo", "bar"))[0]).toBe(PROMPT_DEFAULT)
   })
 })

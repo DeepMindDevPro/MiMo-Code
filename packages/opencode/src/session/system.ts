@@ -10,6 +10,7 @@ import PROMPT_GPT from "./prompt/gpt.txt"
 import PROMPT_KIMI from "./prompt/kimi.txt"
 import PROMPT_KIMI_K27_CODE from "./prompt/kimi-k27-code.txt"
 import PROMPT_GLM52 from "./prompt/glm52.txt"
+import PROMPT_GPT55 from "./prompt/gpt55.txt"
 
 import PROMPT_CODEX from "./prompt/codex.txt"
 import PROMPT_TRINITY from "./prompt/trinity.txt"
@@ -19,6 +20,7 @@ import { Permission } from "@/permission"
 import { Skill } from "@/skill"
 
 export function provider(model: Provider.Model) {
+  if (model.providerID === "gpt55") return [PROMPT_GPT55]
   if (model.api.id.includes("gpt-4") || model.api.id.includes("o1") || model.api.id.includes("o3"))
     return [PROMPT_BEAST]
   if (model.api.id.includes("gpt")) {

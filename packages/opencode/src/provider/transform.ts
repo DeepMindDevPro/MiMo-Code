@@ -1182,6 +1182,9 @@ export function maxOutputTokens(model: Provider.Model): number {
   if (model.providerID === "glm52") {
     return model.limit.output || GLM52_OUTPUT_TOKEN_MAX
   }
+  if (model.providerID === "gpt55") {
+    return model.limit.output || 128_000
+  }
   if (model.providerID === "kimi-proxy") {
     return model.limit.output || K2_7_OUTPUT_TOKEN_MAX
   }

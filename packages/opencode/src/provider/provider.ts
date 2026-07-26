@@ -49,6 +49,41 @@ function stripGlm52Fields(obj: any): any {
   }
   return obj
 }
+
+// GPT-5.5: temperature/top_p/stop_sequences cause 模型服务调用失败 on the JD
+// proxy — must be stripped (capabilities + this strip block as belt-and-suspenders).
+const GPT55_STRIP_FIELDS = new Set(["temperature", "top_p", "stop_sequences"])
+export function stripGpt55Fields(obj: any): any {
+  if (Array.isArray(obj)) return obj.map(stripGpt55Fields)
+  if (obj && typeof obj === "object") {
+    const clean: Record<string, any> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      if (!GPT55_STRIP_FIELDS.has(k)) clean[k] = stripGpt55Fields(v)
+    }
+    return clean
+  }
+  return obj
+}
+
+// Pure transform of a parsed GPT-5.5 request body: strip HARD-FAIL fields, inject
+// reasoning_effort (v2.1 reversal of v1 reasoning:false), soft-cap max_tokens
+// (default 128000, validated via streaming — non-streaming long output hits
+// empty-body at ~120s, but MiMoCode agent loop uses streamText so this is safe).
+// Exported so the strip block in the fetch wrapper and the test suite share one
+// implementation (no logic duplication). Tension A: cap default matches
+// transform.ts maxOutputTokens' 128K (declared budget) — streaming validated.
+// Env var GPT55_REASONING_EFFORT is also read by overflow.ts (tension B).
+export function applyGpt55BodyTransform(body: Record<string, any>): Record<string, any> {
+  const stripped = stripGpt55Fields(body)
+  if (!stripped.reasoning_effort) {
+    stripped.reasoning_effort = process.env.GPT55_REASONING_EFFORT || "high"
+  }
+  const cap = Number(process.env.GPT55_MAX_TOKENS_CAP) || 128_000
+  if (typeof stripped.max_tokens === "number" && stripped.max_tokens > cap) {
+    stripped.max_tokens = cap
+  }
+  return stripped
+}
 // Reserved built-in model tiers: always resolve, falling back to the default
 // model when not configured in `model_groups` (zero-config never errors).
 const BUILTIN_TIERS = new Set(["ultra", "standard", "lite"])
@@ -1546,7 +1581,11 @@ const layer: Layer.Layer<
 
         if (baseURL !== undefined) options["baseURL"] = baseURL
         if (options["apiKey"] === undefined && options["authToken"] === undefined && provider.key) {
-          if (model.providerID === "glm52" || model.providerID === "kimi-proxy") {
+          if (
+            model.providerID === "glm52" ||
+            model.providerID === "kimi-proxy" ||
+            model.providerID === "gpt55"
+          ) {
             options["authToken"] = provider.key
           } else {
             options["apiKey"] = provider.key
@@ -1622,6 +1661,30 @@ const layer: Layer.Layer<
               } catch {
                 // body not valid JSON — leave as-is
               }
+            } catch {
+              // body not valid JSON — leave as-is
+            }
+            if (opts.headers) {
+              const h = new Headers(opts.headers as HeadersInit)
+              h.delete("anthropic-beta")
+              opts.headers = h
+            }
+          }
+
+          // GPT-5.5 proxy: strip HARD-FAIL params (temperature/top_p/stop_sequences),
+          // inject reasoning_effort (v2.1 reversal of v1's reasoning:false), and
+          // soft-cap max_tokens. Tension A resolved by streaming: transform.ts
+          // maxOutputTokens returns 128K (declared budget); the cap default is also
+          // 128K — validated via streaming probes (27116 deltas / 1.6MB / 152s at
+          // max_tokens=128000). Non-streaming long output hits empty-body at ~120s,
+          // but MiMoCode agent loop uses streamText (llm.ts:554) with no non-streaming
+          // gpt55 path, so cap matches declared budget. Set GPT55_MAX_TOKENS_CAP
+          // lower (e.g. 16000) only for non-streaming use. Mirror of the glm52 block;
+          // env var GPT55_REASONING_EFFORT is also read by overflow.ts (tension B).
+          if (model.providerID === "gpt55" && opts.body && opts.method === "POST") {
+            try {
+              const body = JSON.parse(opts.body as string)
+              opts.body = JSON.stringify(applyGpt55BodyTransform(body))
             } catch {
               // body not valid JSON — leave as-is
             }
