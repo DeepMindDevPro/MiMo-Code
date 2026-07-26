@@ -135,14 +135,16 @@ export const layer = Layer.effect(SandboxService, Effect.gen(function* () {
 
 export const defaultLayer = layer.pipe(Layer.provide(ConfigService.defaultLayer))
 
-// Disabled stub for tests / contexts where srt must not initialize (no ripgrep,
-// no sandbox-exec). R=never — provides the tag without any dependency, so test
-// layers that transitively need SandboxService (via bash init) stay R-clean
-// without pulling in the real Config → srt chain.
-export const disabledLayer = Layer.succeed(SandboxService, {
+// Disabled stub — no-op sandbox. Used as bash init's default capture (path C:
+// bash init does NOT yield SandboxService tag, keeping Tool.define R=never;
+// execute reads the real service from Effect.context at call time). Also backs
+// disabledLayer for tests / contexts where srt must not initialize.
+export const disabledStub: SandboxInterface = {
   isEnabled: () => false,
   initialize: () => Effect.void,
   wrapWithSandbox: (command) => Effect.succeed(command),
   reset: () => Effect.void,
   getViolationStore: () => Effect.succeed(null),
-})
+}
+
+export const disabledLayer = Layer.succeed(SandboxService, disabledStub)

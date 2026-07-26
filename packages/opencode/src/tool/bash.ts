@@ -17,6 +17,8 @@ import { Shell } from "@/shell/shell"
 import { SessionCwd } from "./session-cwd"
 import { BashArity } from "@/permission/arity"
 import { DANGEROUS_BASH_PATTERNS, isDangerousRemovalPath } from "@/permission/path-safety"
+import { SandboxService, disabledStub, type SandboxInterface } from "@/sandbox/service"
+import { Context as EffectContext, Option } from "effect"
 import * as Truncate from "./truncate"
 import { Plugin } from "@/plugin"
 import { Effect, Stream } from "effect"
@@ -371,6 +373,11 @@ export const BashTool = Tool.define(
     const fs = yield* AppFileSystem.Service
     const trunc = yield* Truncate.Service
     const plugin = yield* Plugin.Service
+    // §4.4 路径 C: bash init captures disabledStub (NOT yield SandboxService tag).
+    // Keeps Tool.define R clean. execute reads the real SandboxService from
+    // Effect.context via Context.getOption at call time — production AppLayer
+    // provides the real layer, tests use disabledLayer. R=never throughout.
+    const sandboxDefault = disabledStub
 
     const cygpath = Effect.fn("BashTool.cygpath")(function* (shell: string, text: string) {
       const lines = yield* spawner
@@ -703,11 +710,23 @@ export const BashTool = Tool.define(
                 }
               }
 
+              // §4.4 位置 A: non-interactive sandbox wrapping (after ask, before run).
+              // 路径 C: read real SandboxService from Effect.context (R=never). If the
+              // runtime provides it (production AppLayer), use it; else fall back to the
+              // disabled stub captured in init. E36: interactive branch above passes the
+              // ORIGINAL params.command. orDie keeps execute E=never.
+              const ctx0 = yield* Effect.context()
+              const sandbox = Option.getOrElse(EffectContext.getOption(ctx0, SandboxService), () => sandboxDefault)
+              let commandToRun = params.command
+              if (sandbox.isEnabled() && shouldSandbox(params.command)) {
+                commandToRun = yield* sandbox.wrapWithSandbox(params.command, { shell: name }).pipe(Effect.orDie)
+              }
+
               return yield* run(
                 {
                   shell,
                   name,
-                  command: params.command,
+                  command: commandToRun,
                   cwd,
                   env: yield* shellEnv(ctx, cwd),
                   timeout,
