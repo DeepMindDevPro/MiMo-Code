@@ -90,3 +90,7 @@ pdfparse-mcp/
 
 # Playwright MCP page snapshots
 .playwright-mcp/
+
+# Local shell backups (may contain internal endpoint/token references)
+start-integrated.sh.bak.*
+*.bak

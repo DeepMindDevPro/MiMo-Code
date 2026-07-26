@@ -8,6 +8,14 @@ import { Instance } from "../project/instance"
 import { ProjectID } from "../project/schema"
 import { assertMemoryWriteAllowed } from "./memory-path-guard"
 import { AppFileSystem } from "@mimo-ai/shared/filesystem"
+import { DeniedError } from "../permission"
+import {
+  getPathsForPermissionCheck,
+  hasShellInjection,
+  isDangerousDirPath,
+  isDangerousFilePath,
+  isIrrecoverableTarget,
+} from "../permission/path-safety"
 
 type Kind = "file" | "directory"
 
@@ -78,6 +86,37 @@ export const assertWriteAllowed = Effect.fn("Tool.assertWriteAllowed")(function*
   target?: string,
   options?: Options,
 ) {
+  // === Layer 0: path-safety guardrails (§3.4) — deterministic, bypass-immune ===
+  // Runs before the existing external_directory + memory checks. Two tiers:
+  //   hard-deny (shell injection / irrecoverable target) — no legit scenario;
+  //   bypass-immune ask (dangerous file/dir) — user may still approve legit edits.
+  if (target && !options?.bypass) {
+    for (const p of getPathsForPermissionCheck(target)) {
+      if (hasShellInjection(p) || isIrrecoverableTarget(p)) {
+        // Hard-deny: no legit scenario. die (defect) keeps the error channel
+        // clean (never) so callers' execute signatures stay valid — mirrors how
+        // ctx.ask is .pipe(Effect.orDie) at the context() binding site.
+        return yield* Effect.die(
+          new DeniedError({ ruleset: [{ permission: "edit", pattern: p, action: "deny" }] }),
+        )
+      }
+      if (isDangerousFilePath(p) || isDangerousDirPath(p)) {
+        let rel = p
+        try {
+          rel = path.relative(Instance.worktree, p)
+        } catch {
+          // Instance.worktree throws when detached — keep absolute path
+        }
+        yield* ctx.ask({
+          permission: "edit",
+          patterns: [rel],
+          always: ["*"],
+          metadata: { filepath: p, safetyCheck: true },
+        })
+      }
+    }
+  }
+
   yield* assertExternalDirectoryEffect(ctx, target, options)
   if (!target) return
 

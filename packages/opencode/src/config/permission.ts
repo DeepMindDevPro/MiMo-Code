@@ -2,6 +2,9 @@ export * as ConfigPermission from "./permission"
 import { Schema } from "effect"
 import { zod, ZodPreprocess } from "@/util/effect-zod"
 import { withStatics } from "@/util/schema"
+import { Info as SandboxConfig } from "./sandbox"
+import { Info as ClassifierConfig } from "./classifier"
+import { Mode } from "@/permission/mode"
 
 export const Action = Schema.Literals(["ask", "allow", "deny"])
   .annotate({ identifier: "PermissionActionConfig" })
@@ -49,6 +52,9 @@ const ObjectShape = Schema.StructWithRest(
     lsp: Schema.optional(Rule),
     doom_loop: Schema.optional(Action),
     skill: Schema.optional(Rule),
+    mode: Schema.optional(Mode),
+    sandbox: Schema.optional(SandboxConfig),
+    classifier: Schema.optional(ClassifierConfig),
   }),
   [Schema.Record(Schema.String, Rule)],
 )
@@ -74,3 +80,15 @@ const transform = (x: unknown): Record<string, Rule> => {
 
 export const Info = zod(InnerSchema).transform(transform).meta({ ref: "PermissionConfig" })
 export type Info = Record<string, Rule>
+
+// Typed accessor for the sandbox sub-config. ObjectShape carries `sandbox` as
+// an optional SandboxConfig, but Info's type is Record<string, Rule> (transform
+// strips __originalKeys only). This getter bridges the gap type-safely so
+// SandboxService doesn't need an `as any` at the read site.
+export function sandboxConfig(permission: Info): SandboxConfig | undefined {
+  return (permission as Record<string, unknown>).sandbox as SandboxConfig | undefined
+}
+
+export function classifierConfig(permission: Info): ClassifierConfig | undefined {
+  return (permission as Record<string, unknown>).classifier as ClassifierConfig | undefined
+}

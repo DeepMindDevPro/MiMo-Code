@@ -16,12 +16,22 @@ import { Shell } from "@/shell/shell"
 
 import { SessionCwd } from "./session-cwd"
 import { BashArity } from "@/permission/arity"
+import { DANGEROUS_BASH_PATTERNS, isDangerousRemovalPath } from "@/permission/path-safety"
 import * as Truncate from "./truncate"
 import { Plugin } from "@/plugin"
 import { Effect, Stream } from "effect"
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import * as BashInteractive from "./bash-interactive"
+
+// §4.4 shouldSandbox: exclude commands that break under sandbox-exec
+// (setuid/tty/socket-bound). Default-allow everything else. Synchronous — runs
+// in execute (no R requirement) since it only reads params.command.
+function shouldSandbox(command: string): boolean {
+  const excluded = ["sudo", "su", "ssh", "scp", "vim", "nvim", "emacs", "top", "htop", "docker"]
+  const first = command.trim().split(/[\s|&;]+/)[0]?.toLowerCase()
+  return !first || !excluded.includes(first)
+}
 
 const MAX_METADATA_LENGTH = 30_000
 const DEFAULT_TIMEOUT = Flag.MIMOCODE_EXPERIMENTAL_BASH_DEFAULT_TIMEOUT_MS || 2 * 60 * 1000
@@ -83,6 +93,7 @@ type Scan = {
   dirs: Set<string>
   patterns: Set<string>
   always: Set<string>
+  dangerous: boolean
 }
 
 type Chunk = {
@@ -302,7 +313,7 @@ const ask = Effect.fn("BashTool.ask")(function* (ctx: Tool.Context, scan: Scan) 
     permission: "bash",
     patterns: Array.from(scan.patterns),
     always: Array.from(scan.always),
-    metadata: {},
+    metadata: scan.dangerous ? { safetyCheck: true } : {},
   })
 })
 
@@ -395,12 +406,27 @@ export const BashTool = Tool.define(
         dirs: new Set<string>(),
         patterns: new Set<string>(),
         always: new Set<string>(),
+        dangerous: false,
       }
 
       for (const node of commands(root)) {
         const command = parts(node)
         const tokens = command.map((item) => item.text)
         const cmd = ps ? tokens[0]?.toLowerCase() : tokens[0]
+        // §3.5 Layer 0: dangerous command prefix / rm -rf target → mark safetyCheck
+        // (bypass-immune once evaluatePipeline Step1 is wired in Phase 2).
+        if (cmd) {
+          const cmdLower = cmd.toLowerCase()
+          if ((DANGEROUS_BASH_PATTERNS as readonly string[]).includes(cmdLower)) scan.dangerous = true
+          if (cmdLower === "rm") {
+            for (const arg of pathArgs(command, ps)) {
+              if (isDangerousRemovalPath(arg)) {
+                scan.dangerous = true
+                break
+              }
+            }
+          }
+        }
 
         if (cmd && FILES.has(cmd)) {
           for (const arg of pathArgs(command, ps)) {

@@ -7,6 +7,7 @@ import { Bus } from "@/bus"
 import { Auth } from "@/auth"
 import { Account } from "@/account/account"
 import { Config } from "@/config"
+import * as Sandbox from "@/sandbox/service"
 import { Git } from "@/git"
 import { Ripgrep } from "@/file/ripgrep"
 import { File } from "@/file"
@@ -84,6 +85,7 @@ export const AppLayer = Layer.suspend(() =>
     Discovery.defaultLayer,
     Question.defaultLayer,
     Permission.defaultLayer,
+    Sandbox.defaultLayer,
     Todo.defaultLayer,
     Session.defaultLayer,
     SessionStatus.defaultLayer,
@@ -119,7 +121,10 @@ export const AppLayer = Layer.suspend(() =>
     WorkflowRuntime.defaultLayer,
     Memory.defaultLayer,
     History.defaultLayer,
-  ).pipe(Layer.provideMerge(Observability.layer), Layer.provideMerge(BashInteractive.defaultLayer)),
+  ).pipe(
+    Layer.provideMerge(Observability.layer),
+    Layer.provideMerge(BashInteractive.defaultLayer),
+  ),
 )
 
 const rt = ManagedRuntime.make(AppLayer, { memoMap })

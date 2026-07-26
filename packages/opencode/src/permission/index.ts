@@ -14,6 +14,7 @@ import { Deferred, Effect, Layer, Schema, Context } from "effect"
 import os from "os"
 import { evaluate as evalRule } from "./evaluate"
 import { PermissionID } from "./schema"
+import { type Mode, getPermissionMode } from "./mode"
 
 const log = Log.create({ service: "permission" })
 
@@ -152,6 +153,57 @@ export function evaluate(permission: string, pattern: string, ...rulesets: Rules
   return evalRule(permission, pattern, ...rulesets)
 }
 
+// §5.2 evaluatePipeline — the single evaluation entry point for ask (E42).
+// Layered: Step1 Layer0 safetyCheck (bypass-immune) → Step2 explicit deny/allow
+// → Step3 mode dispatch. Pure function; the auto-mode classifier lives in the
+// Tool.execute wrap layer (〇-I path C), not here — auto just returns the rule
+// (ask) and the wrap layer decides whether to invoke the classifier first.
+export type PipelineResult = { action: Action; reason: string; bypassImmune?: boolean }
+
+const WRITE_PERMISSIONS = new Set(["edit", "write", "external_directory"])
+
+export function evaluatePipeline(input: {
+  permission: string
+  pattern: string
+  mode: Mode
+  ruleset: Ruleset
+  metadata?: Record<string, unknown>
+}): PipelineResult {
+  const { permission, pattern, mode, ruleset, metadata } = input
+
+  // Step 1: Layer 0 safety guardrail (bypass-immune). E43: safetyCheck is a
+  // boolean set by assertWriteAllowed / bash collect on dangerous paths. Forces
+  // ask regardless of mode — bypass cannot skip it.
+  if (metadata?.safetyCheck === true) {
+    return { action: "ask", reason: "safety check (bypass-immune)", bypassImmune: true }
+  }
+
+  // Step 2: explicit deny/allow rules — respected in every mode.
+  const rule = evaluate(permission, pattern, ruleset)
+  if (rule.action === "deny") return { action: "deny", reason: "denied by rule" }
+
+  // Step 3: mode dispatch.
+  switch (mode) {
+    case "bypass":
+      return { action: "allow", reason: "bypass mode" }
+    case "plan":
+      return WRITE_PERMISSIONS.has(permission)
+        ? { action: "deny", reason: "plan mode (read-only)" }
+        : { action: rule.action, reason: "plan mode (read op)" }
+    case "acceptEdits":
+      if (WRITE_PERMISSIONS.has(permission)) {
+        return { action: "allow", reason: "acceptEdits (in CWD)" }
+      }
+      return { action: rule.action, reason: "acceptEdits (non-write)" }
+    case "auto":
+      // E26: auto returns the rule (ask) — the classifier trigger lives in the
+      // Tool.execute wrap layer (path C), not in Permission.ask.
+      return { action: rule.action, reason: "auto mode (rule)" }
+    default: // default
+      return { action: rule.action, reason: "default mode" }
+  }
+}
+
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
 
 export const layer = Layer.effect(
@@ -185,17 +237,27 @@ export const layer = Layer.effect(
       const { approved, pending } = yield* InstanceState.get(state)
       const { ruleset, ...request } = input
       let needsAsk = false
+      // E42: evaluatePipeline is the single evaluation entry — mode dispatch +
+      // safetyCheck bypass-immunity live here. auto-mode classifier is NOT here
+      // (path C, 〇-I): it lives in Tool.execute wrap layer.
+      const mode = yield* getPermissionMode(request.sessionID)
 
       for (const pattern of request.patterns) {
-        const rule = evaluate(request.permission, pattern, ruleset, approved)
-        log.info("evaluated", { permission: request.permission, pattern, action: rule })
-        if (rule.action === "deny") {
+        const result = evaluatePipeline({
+          permission: request.permission,
+          pattern,
+          mode,
+          ruleset: [...ruleset, ...approved],
+          metadata: request.metadata,
+        })
+        log.info("evaluated", { permission: request.permission, pattern, action: result.action, reason: result.reason })
+        if (result.action === "deny") {
           return yield* new DeniedError({
             ruleset: ruleset.filter((rule) => Wildcard.match(request.permission, rule.permission)),
           })
         }
-        if (rule.action === "allow") continue
-        needsAsk = true
+        if (result.action === "allow") continue
+        needsAsk = true // action === "ask" (incl. safetyCheck bypassImmune)
       }
 
       // Non-interactive caller (system-spawned background agent): no human is
@@ -335,7 +397,13 @@ function expand(pattern: string): string {
 
 export function fromConfig(permission: ConfigPermission.Info) {
   const ruleset: Ruleset = []
+  // E34: skip non-Rule config fields. ObjectShape now carries `sandbox` (and
+  // later mode/classifier); without this guard, fromConfig would treat
+  // `sandbox:{enabled:true,...}` as a Rule and push garbage rules
+  // ({permission:"enabled", action:true}) — polluting every tool's eval.
+  const NON_RULE_KEYS = new Set(["__originalKeys", "sandbox", "mode", "classifier"])
   for (const [key, value] of Object.entries(permission)) {
+    if (NON_RULE_KEYS.has(key)) continue
     if (typeof value === "string") {
       ruleset.push({ permission: key, action: value, pattern: "*" })
       continue
