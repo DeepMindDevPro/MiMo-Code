@@ -10,7 +10,7 @@ import { zod } from "@/util/effect-zod"
 import { Log } from "@/util"
 import { withStatics } from "@/util/schema"
 import { Wildcard } from "@/util"
-import { Deferred, Effect, Layer, Schema, Context } from "effect"
+import { Deferred, Effect, Layer, Schema, Context, Option } from "effect"
 import os from "os"
 import { evaluate as evalRule } from "./evaluate"
 import { PermissionID } from "./schema"
@@ -85,7 +85,27 @@ export const Event = {
       }),
     ),
   ),
+  // 〇-K K4: auto-allow audit event (classifier allowed → execute proceeded without
+  // human ask). Subscribed by TUI/logs so auto-allows stay visible, not silent.
+  AutoAllowed: BusEvent.define(
+    "permission.auto-allowed",
+    zod(
+      Schema.Struct({
+        tool: Schema.String,
+        sessionID: SessionID,
+      }),
+    ),
+  ),
 }
+
+// 〇-K K2: per-fiber auto-approved rules. When a classifier allows a tool call,
+// autoApprove pushes a temp {permission:"*", action:"allow"} rule into this
+// Context value for the duration of execute. Per-fiber isolation means
+// concurrent tools can't read each other's temp rules (fixes A2 串扰).
+// R=never when provided; default empty array when no provider.
+export class AutoApprovedRules extends Context.Service<AutoApprovedRules, ReadonlyArray<Rule>>()(
+  "@opencode/AutoApprovedRules",
+) {}
 
 export class RejectedError extends Schema.TaggedErrorClass<RejectedError>()("PermissionRejectedError", {}) {
   override get message() {
@@ -241,13 +261,17 @@ export const layer = Layer.effect(
       // safetyCheck bypass-immunity live here. auto-mode classifier is NOT here
       // (path C, 〇-I): it lives in Tool.execute wrap layer.
       const mode = yield* getPermissionMode(request.sessionID)
+      // 〇-K K2: per-fiber auto-approved rules (from autoApprove scope). Reads
+      // the Context value; defaults to [] when no provider (normal non-auto path).
+      const ctx0 = yield* Effect.context()
+      const autoRules = Context.getOption(ctx0, AutoApprovedRules).pipe(Option.getOrElse(() => [] as ReadonlyArray<Rule>))
 
       for (const pattern of request.patterns) {
         const result = evaluatePipeline({
           permission: request.permission,
           pattern,
           mode,
-          ruleset: [...ruleset, ...approved],
+          ruleset: [...ruleset, ...approved, ...autoRules],
           metadata: request.metadata,
         })
         log.info("evaluated", { permission: request.permission, pattern, action: result.action, reason: result.reason })
@@ -440,6 +464,25 @@ export function disabled(tools: string[], ruleset: Ruleset): Set<string> {
   }
   return result
 }
+
+// 〇-K K2: autoApprove — scope a tool execute under a temp allow rule so the
+// classifier-allowed call skips human ask. Per-fiber isolation via
+// AutoApprovedRules Context value (concurrent tools can't cross-read). The temp
+// rule is {permission:"*", action:"allow"} (A1 fix: covers all permission types
+// incl. external_directory). Effect.ensuring guarantees cleanup on any exit.
+export const autoApprove = Effect.fn("Permission.autoApprove")(
+  function* <R, E, A>(tool: string, sessionID: SessionID, body: Effect.Effect<A, E, R>) {
+    const tempRule: Rule = { permission: "*", pattern: "*", action: "allow" }
+    const ctx0 = yield* Effect.context()
+    const current = Context.getOption(ctx0, AutoApprovedRules).pipe(
+      Option.getOrElse(() => [] as ReadonlyArray<Rule>),
+    )
+    // Audit: auto-allow is visible, not silent (K4 Event.AutoAllowed).
+    const bus = yield* Bus.Service
+    yield* bus.publish(Event.AutoAllowed, { tool, sessionID })
+    return yield* body.pipe(Effect.provideService(AutoApprovedRules, [...current, tempRule]))
+  },
+)
 
 export const defaultLayer = layer.pipe(Layer.provide(Bus.layer))
 

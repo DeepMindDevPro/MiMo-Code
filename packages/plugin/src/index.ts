@@ -232,6 +232,7 @@ export type AuthOuathResult = AuthOAuthResult
 export const BUILT_IN_AGENTS = [
   "main", "general", "build", "explore", "summary",
   "title", "checkpoint-writer", "dream", "distill", "compaction",
+  "classifier-fast", "classifier-thinking",
 ] as const
 
 export type BuiltInAgent = (typeof BUILT_IN_AGENTS)[number]

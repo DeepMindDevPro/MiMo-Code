@@ -41,6 +41,16 @@ export interface Def<Parameters extends z.ZodType = z.ZodType, M extends Metadat
   parameters: Parameters
   execute(args: z.infer<Parameters>, ctx: Context): Effect.Effect<ExecuteResult<M>>
   formatValidationError?(error: z.ZodError): string
+  // §7.6 classifier projection: expose a minimal shape to the AI classifier
+  // (default raw args). Returns null → skip classifier (safe-tool whitelist).
+  toClassifierInput?(args: z.infer<Parameters>): Record<string, unknown> | null
+  isReadOnly?(): boolean
+  isDestructive?(): boolean
+  // 〇-K: Layer 0 dangerous pre-check (path C mirror of evaluatePipeline Step1).
+  // Returns {dangerous:true} → wrap skips classifier, runs original execute
+  // (its ctx.ask carries metadata.safetyCheck:true → bypass-immune). Default
+  // {dangerous:false} for tools that don't implement it (read/glob/grep/lsp).
+  safetyCheck?(args: z.infer<Parameters>, ctx: Context): Effect.Effect<{ dangerous: boolean; reason?: string }>
   shell?: {
     description: string
     parse(script: string): Effect.Effect<z.infer<Parameters>[], unknown>

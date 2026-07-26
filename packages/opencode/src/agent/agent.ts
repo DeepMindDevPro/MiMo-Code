@@ -12,6 +12,7 @@ import PROMPT_GENERATE from "./generate.txt"
 import PROMPT_EXPLORE from "./prompt/explore.txt"
 import PROMPT_DREAM from "./prompt/dream.txt"
 import PROMPT_DISTILL from "./prompt/distill.txt"
+import PROMPT_CLASSIFIER from "./prompt/classifier.txt"
 import PROMPT_SUMMARY from "./prompt/summary.txt"
 import PROMPT_COMPACTION from "./prompt/compaction.txt"
 import PROMPT_TITLE from "./prompt/title.txt"
@@ -359,6 +360,31 @@ export const layer = Layer.effect(
               user,
             ),
             toolAllowlist: ["read", "write", "edit", "glob", "grep", "memory", "bash"],
+          },
+          // 〇-L D1: dual classifier agents (stage1 fast / stage2 thinking). Each
+          // carries its own modelRef (single agent can't hold two tiers). Pure-text,
+          // no tools — permission全 deny (defense against accidental tool calls).
+          "classifier-fast": {
+            name: "classifier-fast",
+            mode: "subagent" as const,
+            options: {},
+            native: true,
+            hidden: true,
+            prompt: PROMPT_CLASSIFIER,
+            modelRef: "lite",
+            permission: Permission.merge(Permission.fromConfig({ "*": "deny" }), user),
+            toolAllowlist: [],
+          },
+          "classifier-thinking": {
+            name: "classifier-thinking",
+            mode: "subagent" as const,
+            options: {},
+            native: true,
+            hidden: true,
+            prompt: PROMPT_CLASSIFIER,
+            modelRef: "standard",
+            permission: Permission.merge(Permission.fromConfig({ "*": "deny" }), user),
+            toolAllowlist: [],
           },
         }
 
