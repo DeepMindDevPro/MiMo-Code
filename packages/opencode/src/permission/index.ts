@@ -14,7 +14,7 @@ import { Deferred, Effect, Layer, Schema, Context, Option } from "effect"
 import os from "os"
 import { evaluate as evalRule } from "./evaluate"
 import { PermissionID } from "./schema"
-import { type Mode, getPermissionMode } from "./mode"
+import { type Mode, getPermissionMode, setPermissionMode } from "./mode"
 
 const log = Log.create({ service: "permission" })
 
@@ -93,6 +93,17 @@ export const Event = {
       Schema.Struct({
         tool: Schema.String,
         sessionID: SessionID,
+      }),
+    ),
+  ),
+  // §5.3 TUI mode change event — Shift+Tab cycles mode; this event syncs the
+  // new mode to the TUI (separate JS realm) so the footer badge updates.
+  ModeChanged: BusEvent.define(
+    "permission.mode.changed",
+    zod(
+      Schema.Struct({
+        sessionID: SessionID,
+        mode: Schema.String,
       }),
     ),
   ),
@@ -486,6 +497,18 @@ export const autoApprove = Effect.fn("Permission.autoApprove")(
     return yield* body.pipe(Effect.provideService(AutoApprovedRules, [...current, tempRule]))
   },
 )
+
+// §5.3 setMode — write mode to the session Map + publish ModeChanged event so
+// the TUI footer badge syncs (cross-realm via bus event). Path C: bus via
+// Effect.context+getOption (R=never).
+export const setMode = Effect.fn("Permission.setMode")(function* (sessionID: SessionID, mode: Mode) {
+  setPermissionMode(sessionID, mode)
+  const ctx0 = yield* Effect.context()
+  const busOpt = Context.getOption(ctx0, Bus.Service)
+  if (Option.isSome(busOpt)) {
+    yield* busOpt.value.publish(Event.ModeChanged, { sessionID, mode })
+  }
+})
 
 export const defaultLayer = layer.pipe(Layer.provide(Bus.layer))
 

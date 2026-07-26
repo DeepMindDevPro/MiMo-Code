@@ -138,6 +138,9 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       permission: {
         [sessionID: string]: PermissionRequest[]
       }
+      permissionMode: {
+        [sessionID: string]: string
+      }
       question: {
         [sessionID: string]: QuestionRequest[]
       }
@@ -202,6 +205,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       status: "loading",
       agent: [],
       permission: {},
+      permissionMode: {},
       question: {},
       command: [],
       provider: [],
@@ -272,6 +276,12 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
               draft.splice(match.index, 0, request)
             }),
           )
+          break
+        }
+
+        case "permission.mode.changed": {
+          // §5.3 TUI mode sync — Shift+Tab cycle publishes this; footer badge reads it
+          setStore("permissionMode", event.properties.sessionID, event.properties.mode)
           break
         }
 

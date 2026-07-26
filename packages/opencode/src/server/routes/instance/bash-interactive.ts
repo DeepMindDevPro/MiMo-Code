@@ -2,6 +2,8 @@ import { Hono } from "hono"
 import { describeRoute, validator } from "hono-openapi"
 import { resolver } from "hono-openapi"
 import * as BashInteractive from "@/tool/bash-interactive"
+import { SandboxService } from "@/sandbox/service"
+import { Effect } from "effect"
 import z from "zod"
 import { errors } from "../../error"
 import { lazy } from "@/util/lazy"
@@ -10,6 +12,14 @@ import { jsonRequest } from "./trace"
 const ReplyInput = z.object({
   output: z.string().describe("Captured output from the interactive command"),
   exitCode: z.number().describe("Exit code of the interactive command"),
+})
+
+// E40: wrap an interactive command with sandbox-exec before the TUI spawns it.
+// The TUI runs in a separate JS realm (Worker) and cannot access SandboxService
+// directly — it fetches this route, the worker-side handler calls wrapWithSandbox.
+const WrapInput = z.object({
+  command: z.string().describe("The interactive command to sandbox-wrap"),
+  shell: z.string().optional().describe("Shell name (e.g. sh, pwsh)"),
 })
 
 export const BashInteractiveRoutes = lazy(() =>
@@ -77,6 +87,39 @@ export const BashInteractiveRoutes = lazy(() =>
             exitCode: json.exitCode,
           })
           return true
+        }),
+    )
+    .post(
+      "/:id/wrap",
+      describeRoute({
+        summary: "Sandbox-wrap an interactive bash command",
+        description:
+          "Wraps the given command with sandbox-exec via the worker-side SandboxService. " +
+          "Returns the original command if the sandbox is disabled or wrapping fails (fail-open). " +
+          "Used by the TUI before spawning interactive commands (ssh/sudo/etc) so they cannot escape the OS sandbox.",
+        operationId: "bash.interactive.wrap",
+        responses: {
+          200: {
+            description: "Wrapped (or original) command",
+            content: {
+              "application/json": {
+                schema: resolver(z.object({ command: z.string() })),
+              },
+            },
+          },
+          ...errors(400),
+        },
+      }),
+      validator("param", z.object({ id: z.string() })),
+      validator("json", WrapInput),
+      async (c) =>
+        jsonRequest("BashInteractiveRoutes.wrap", c, function* () {
+          const json = c.req.valid("json")
+          const sandbox = yield* SandboxService
+          const wrapped = yield* sandbox
+            .wrapWithSandbox(json.command, { shell: json.shell })
+            .pipe(Effect.catchTag("SandboxError", () => Effect.succeed(json.command)))
+          return { command: wrapped }
         }),
     ),
 )

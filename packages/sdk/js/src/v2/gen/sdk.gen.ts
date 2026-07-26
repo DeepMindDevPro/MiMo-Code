@@ -16,6 +16,8 @@ import type {
   BashInteractiveListResponses,
   BashInteractiveReplyErrors,
   BashInteractiveReplyResponses,
+  BashInteractiveWrapErrors,
+  BashInteractiveWrapResponses,
   CommandListResponses,
   Config as Config3,
   ConfigGetResponses,
@@ -93,6 +95,8 @@ import type {
   PermissionRespondErrors,
   PermissionRespondResponses,
   PermissionRuleset,
+  PermissionSetModeErrors,
+  PermissionSetModeResponses,
   ProjectCurrentResponses,
   ProjectInitGitResponses,
   ProjectListResponses,
@@ -3024,6 +3028,45 @@ export class Permission extends HeyApiClient {
       ...params,
     })
   }
+
+  /**
+   * Set permission mode for a session
+   *
+   * Sets the permission mode (default/acceptEdits/plan/auto/bypass) for the given session. Used by the TUI Shift+Tab cycle. Publishes a permission.mode.changed event so the footer badge syncs.
+   */
+  public setMode<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      sessionID?: string
+      mode?: "default" | "acceptEdits" | "plan" | "auto" | "bypass"
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "sessionID" },
+            { in: "body", key: "mode" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<PermissionSetModeResponses, PermissionSetModeErrors, ThrowOnError>({
+      url: "/permission/mode",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
 }
 
 export class Workflow extends HeyApiClient {
@@ -3338,6 +3381,49 @@ export class Interactive extends HeyApiClient {
         ...params.headers,
       },
     })
+  }
+
+  /**
+   * Sandbox-wrap an interactive bash command
+   *
+   * Wraps the given command with sandbox-exec via the worker-side SandboxService. Returns the original command if the sandbox is disabled or wrapping fails (fail-open). Used by the TUI before spawning interactive commands (ssh/sudo/etc) so they cannot escape the OS sandbox.
+   */
+  public wrap<ThrowOnError extends boolean = false>(
+    parameters: {
+      id: string
+      directory?: string
+      workspace?: string
+      command?: string
+      shell?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "id" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "command" },
+            { in: "body", key: "shell" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<BashInteractiveWrapResponses, BashInteractiveWrapErrors, ThrowOnError>(
+      {
+        url: "/bash-interactive/{id}/wrap",
+        ...options,
+        ...params,
+        headers: {
+          "Content-Type": "application/json",
+          ...options?.headers,
+          ...params.headers,
+        },
+      },
+    )
   }
 }
 

@@ -1032,10 +1032,32 @@ function App(props: { onSnapshot?: () => Promise<string[]> }) {
       let output = ""
       try {
         const shell = process.platform === "win32" ? "cmd" : "sh"
-        const args = process.platform === "win32" ? ["/c", command] : ["-c", command]
+        // E40: fetch sandbox-wrapped command from the worker (TUI is a separate
+        // JS realm — cannot yield* SandboxService). Excluded commands (sudo/ssh/
+        // vim/top/docker) break under sandbox-exec; skip wrap for them. Worker
+        // returns the original command if sandbox disabled (fail-open).
+        const INTERACTIVE_SANDBOX_EXCLUDED = ["sudo", "su", "ssh", "scp", "vim", "nvim", "emacs", "top", "htop", "docker"]
+        let cmdToRun = command
+        const firstToken = command.trim().split(/[\s|&;]+/)[0]?.toLowerCase()
+        if (firstToken && !INTERACTIVE_SANDBOX_EXCLUDED.includes(firstToken)) {
+          try {
+            const wrapRes = await (sdk.fetch ?? fetch)(`${sdk.url}/bash-interactive/${id}/wrap`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ command, shell }),
+            })
+            if (wrapRes.ok) {
+              const data = (await wrapRes.json()) as { command?: string }
+              if (data.command) cmdToRun = data.command
+            }
+          } catch {
+            // fail-open: use original command
+          }
+        }
+        const args = process.platform === "win32" ? ["/c", cmdToRun] : ["-c", cmdToRun]
         process.stdout.write(`\x1b[2J\x1b[H`) // clear screen
         process.stdout.write(`\x1b[1m[Interactive] ${description}\x1b[0m\n`)
-        process.stdout.write(`\x1b[2m$ ${command}\x1b[0m\n\n`)
+        process.stdout.write(`\x1b[2m$ ${command}\x1b[0m\n\n`) // show original (not wrapped) for UX
         const proc = Process.spawn([shell, ...args], {
           stdin: "inherit",
           stdout: "inherit",

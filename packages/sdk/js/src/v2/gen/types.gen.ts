@@ -342,6 +342,51 @@ export type EventServerInstanceDisposed = {
   }
 }
 
+export type PermissionRequest = {
+  id: string
+  sessionID: string
+  permission: string
+  patterns: Array<string>
+  metadata: {
+    [key: string]: unknown
+  }
+  always: Array<string>
+  tool?: {
+    messageID: string
+    callID: string
+  }
+}
+
+export type EventPermissionAsked = {
+  type: "permission.asked"
+  properties: PermissionRequest
+}
+
+export type EventPermissionReplied = {
+  type: "permission.replied"
+  properties: {
+    sessionID: string
+    requestID: string
+    reply: "once" | "always" | "reject"
+  }
+}
+
+export type EventPermissionAutoAllowed = {
+  type: "permission.auto-allowed"
+  properties: {
+    tool: string
+    sessionID: string
+  }
+}
+
+export type EventPermissionModeChanged = {
+  type: "permission.mode.changed"
+  properties: {
+    sessionID: string
+    mode: string
+  }
+}
+
 export type EventFileEdited = {
   type: "file.edited"
   properties: {
@@ -394,35 +439,6 @@ export type EventMessagePartDelta = {
     partID: string
     field: string
     delta: string
-  }
-}
-
-export type PermissionRequest = {
-  id: string
-  sessionID: string
-  permission: string
-  patterns: Array<string>
-  metadata: {
-    [key: string]: unknown
-  }
-  always: Array<string>
-  tool?: {
-    messageID: string
-    callID: string
-  }
-}
-
-export type EventPermissionAsked = {
-  type: "permission.asked"
-  properties: PermissionRequest
-}
-
-export type EventPermissionReplied = {
-  type: "permission.replied"
-  properties: {
-    sessionID: string
-    requestID: string
-    reply: "once" | "always" | "reject"
   }
 }
 
@@ -1525,6 +1541,10 @@ export type GlobalEvent = {
     | EventWorkflowChildFailed
     | EventProjectUpdated
     | EventServerInstanceDisposed
+    | EventPermissionAsked
+    | EventPermissionReplied
+    | EventPermissionAutoAllowed
+    | EventPermissionModeChanged
     | EventFileEdited
     | EventFileWatcherUpdated
     | EventLspClientDiagnostics
@@ -1532,8 +1552,6 @@ export type GlobalEvent = {
     | EventInstallationUpdated
     | EventInstallationUpdateAvailable
     | EventMessagePartDelta
-    | EventPermissionAsked
-    | EventPermissionReplied
     | EventSessionDiff
     | EventSessionError
     | EventSessionRetryAttempt
@@ -2752,6 +2770,10 @@ export type Event =
   | EventWorkflowChildFailed
   | EventProjectUpdated
   | EventServerInstanceDisposed
+  | EventPermissionAsked
+  | EventPermissionReplied
+  | EventPermissionAutoAllowed
+  | EventPermissionModeChanged
   | EventFileEdited
   | EventFileWatcherUpdated
   | EventLspClientDiagnostics
@@ -2759,8 +2781,6 @@ export type Event =
   | EventInstallationUpdated
   | EventInstallationUpdateAvailable
   | EventMessagePartDelta
-  | EventPermissionAsked
-  | EventPermissionReplied
   | EventSessionDiff
   | EventSessionError
   | EventSessionRetryAttempt
@@ -5306,6 +5326,39 @@ export type PermissionListResponses = {
 
 export type PermissionListResponse = PermissionListResponses[keyof PermissionListResponses]
 
+export type PermissionSetModeData = {
+  body?: {
+    sessionID: string
+    mode: "default" | "acceptEdits" | "plan" | "auto" | "bypass"
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/permission/mode"
+}
+
+export type PermissionSetModeErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type PermissionSetModeError = PermissionSetModeErrors[keyof PermissionSetModeErrors]
+
+export type PermissionSetModeResponses = {
+  /**
+   * Mode set
+   */
+  200: {
+    mode: string
+  }
+}
+
+export type PermissionSetModeResponse = PermissionSetModeResponses[keyof PermissionSetModeResponses]
+
 export type WorkflowListData = {
   body?: never
   path?: never
@@ -5560,6 +5613,47 @@ export type BashInteractiveReplyResponses = {
 }
 
 export type BashInteractiveReplyResponse = BashInteractiveReplyResponses[keyof BashInteractiveReplyResponses]
+
+export type BashInteractiveWrapData = {
+  body?: {
+    /**
+     * The interactive command to sandbox-wrap
+     */
+    command: string
+    /**
+     * Shell name (e.g. sh, pwsh)
+     */
+    shell?: string
+  }
+  path: {
+    id: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/bash-interactive/{id}/wrap"
+}
+
+export type BashInteractiveWrapErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type BashInteractiveWrapError = BashInteractiveWrapErrors[keyof BashInteractiveWrapErrors]
+
+export type BashInteractiveWrapResponses = {
+  /**
+   * Wrapped (or original) command
+   */
+  200: {
+    command: string
+  }
+}
+
+export type BashInteractiveWrapResponse = BashInteractiveWrapResponses[keyof BashInteractiveWrapResponses]
 
 export type ProviderListData = {
   body?: never

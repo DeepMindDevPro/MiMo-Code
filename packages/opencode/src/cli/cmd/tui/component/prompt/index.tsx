@@ -1490,6 +1490,27 @@ export function Prompt(props: PromptProps) {
                   e.preventDefault()
                   return
                 }
+                // §5.3 Shift+Tab cycles permission mode (default→acceptEdits→plan→auto→bypass)
+                if (e.name === "tab" && e.shift) {
+                  e.preventDefault()
+                  if (route.data.type === "session") {
+                    const sid = route.data.sessionID
+                    const MODE_CYCLE = ["default", "acceptEdits", "plan", "auto", "bypass"] as const
+                    const current = sync.data.permissionMode[sid] ?? "default"
+                    const idx = MODE_CYCLE.indexOf(current as (typeof MODE_CYCLE)[number])
+                    const next = MODE_CYCLE[(idx + 1) % MODE_CYCLE.length]
+                    try {
+                      await (sdk.fetch ?? fetch)(`${sdk.url}/permission/mode`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ sessionID: sid, mode: next }),
+                      })
+                    } catch {
+                      // fail-silent: mode just doesn't cycle
+                    }
+                  }
+                  return
+                }
                 // Handle Ctrl+V for terminals that forward it to the app as a raw
                 // keypress (common on macOS/Linux). The textarea has no built-in
                 // paste action, so without this nothing gets inserted. Terminals

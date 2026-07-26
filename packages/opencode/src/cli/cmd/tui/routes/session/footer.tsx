@@ -17,6 +17,21 @@ export function Footer() {
     if (route.data.type !== "session") return []
     return sync.data.permission[route.data.sessionID] ?? []
   })
+  // §5.3 permission mode badge — reads sync.permissionMode (set via Shift+Tab)
+  const MODE_COLOR = {
+    default: theme.textMuted,
+    acceptEdits: theme.warning,
+    plan: theme.success,
+    auto: theme.success,
+    bypass: theme.error,
+  }
+  const modeBadge = createMemo(() => {
+    if (route.data.type !== "session") return null
+    const m = sync.data.permissionMode[route.data.sessionID]
+    if (!m) return null
+    const color = (MODE_COLOR as Record<string, typeof theme.textMuted>)[m] ?? theme.textMuted
+    return { label: m, color }
+  })
   const directory = useDirectory()
   const connected = useConnected()
 
@@ -64,6 +79,11 @@ export function Footer() {
               <text fg={theme.warning}>
                 <span style={{ fg: theme.warning }}>△</span> {permissions().length} Permission
                 {permissions().length > 1 ? "s" : ""}
+              </text>
+            </Show>
+            <Show when={modeBadge()}>
+              <text fg={modeBadge()!.color}>
+                <span style={{ fg: modeBadge()!.color }}>⊕</span> {modeBadge()!.label}
               </text>
             </Show>
             <text fg={theme.text}>

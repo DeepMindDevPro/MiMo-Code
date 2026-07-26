@@ -69,5 +69,33 @@ export const PermissionRoutes = lazy(() =>
           const svc = yield* Permission.Service
           return yield* svc.list()
         }),
+    )
+    .post(
+      "/mode",
+      describeRoute({
+        summary: "Set permission mode for a session",
+        description:
+          "Sets the permission mode (default/acceptEdits/plan/auto/bypass) for the given session. " +
+          "Used by the TUI Shift+Tab cycle. Publishes a permission.mode.changed event so the footer badge syncs.",
+        operationId: "permission.setMode",
+        responses: {
+          200: {
+            description: "Mode set",
+            content: {
+              "application/json": {
+                schema: resolver(z.object({ mode: z.string() })),
+              },
+            },
+          },
+          ...errors(400),
+        },
+      }),
+      validator("json", z.object({ sessionID: z.string(), mode: z.enum(["default", "acceptEdits", "plan", "auto", "bypass"]) })),
+      async (c) =>
+        jsonRequest("PermissionRoutes.setMode", c, function* () {
+          const json = c.req.valid("json")
+          yield* Permission.setMode(json.sessionID as never, json.mode as never)
+          return { mode: json.mode }
+        }),
     ),
 )
