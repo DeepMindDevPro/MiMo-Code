@@ -1780,6 +1780,7 @@ export class Session2 extends HeyApiClient {
       contextWatermark?: string
       title?: string
       permission?: PermissionRuleset
+      permissionMode?: string
       workspaceID?: string
     },
     options?: Options<never, ThrowOnError>,
@@ -1796,6 +1797,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "contextWatermark" },
             { in: "body", key: "title" },
             { in: "body", key: "permission" },
+            { in: "body", key: "permissionMode" },
             { in: "body", key: "workspaceID" },
           ],
         },

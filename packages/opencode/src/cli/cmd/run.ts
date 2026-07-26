@@ -288,6 +288,12 @@ export const RunCommand = cmd({
         describe: "auto-approve permissions that are not explicitly denied (dangerous!)",
         default: false,
       })
+      .option("permission-mode", {
+        type: "string",
+        describe: "initial permission mode (default|acceptEdits|plan|auto|bypass)",
+        default: undefined,
+        choices: ["default", "acceptEdits", "plan", "auto", "bypass"],
+      })
   },
   handler: async (args) => {
     let message = [...args.message, ...(args["--"] || [])]
@@ -375,7 +381,10 @@ export const RunCommand = cmd({
       if (baseID) return baseID
 
       const name = title()
-      const result = await sdk.session.create({ title: name, permission: rules })
+      // §5.4: --dangerously-skip-permissions maps to bypass mode (Layer 0 safetyCheck
+      // still fires — bypass is NOT a free pass). --permission-mode takes precedence.
+      const mode = args["permission-mode"] ?? (args["dangerously-skip-permissions"] ? "bypass" : undefined)
+      const result = await sdk.session.create({ title: name, permission: rules, permissionMode: mode })
       return result.data?.id
     }
 

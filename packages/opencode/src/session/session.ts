@@ -26,6 +26,7 @@ import { SessionID, MessageID, PartID } from "./schema"
 
 import type { Provider } from "@/provider"
 import { Permission } from "@/permission"
+import { setPermissionMode, type Mode } from "@/permission/mode"
 import { Global } from "@/global"
 import { ActorRegistry } from "@/actor/registry"
 import { Effect, Layer, Option, Context } from "effect"
@@ -190,6 +191,7 @@ export const CreateInput = z
     contextWatermark: MessageID.zod.optional(),
     title: z.string().optional(),
     permission: Info.shape.permission,
+    permissionMode: z.string().optional(), // §5.4 initial permission mode (default/acceptEdits/plan/auto/bypass)
     workspaceID: WorkspaceID.zod.optional(),
   })
   .optional()
@@ -585,11 +587,12 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
       contextWatermark?: MessageID
       title?: string
       permission?: Permission.Ruleset
+      permissionMode?: string
       workspaceID?: WorkspaceID
     }) {
       const directory = yield* InstanceState.directory
       const workspace = yield* InstanceState.workspaceID
-      return yield* createNext({
+      const result = yield* createNext({
         parentID: input?.parentID,
         contextFrom: input?.contextFrom,
         contextWatermark: input?.contextWatermark,
@@ -598,6 +601,10 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
         permission: input?.permission,
         workspaceID: workspace,
       })
+      if (input?.permissionMode) {
+        setPermissionMode(result.id, input.permissionMode as Mode)
+      }
+      return result
     })
 
     const fork = Effect.fn("Session.fork")(function* (input: { sessionID: SessionID; messageID?: MessageID }) {

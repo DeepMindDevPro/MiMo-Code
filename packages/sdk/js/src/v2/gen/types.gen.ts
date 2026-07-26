@@ -1620,6 +1620,34 @@ export type PermissionObjectConfig = {
 
 export type PermissionRuleConfig = PermissionActionConfig | PermissionObjectConfig
 
+export type SandboxFilesystemConfig = {
+  denyRead?: Array<string>
+  allowRead?: Array<string>
+  allowWrite?: Array<string>
+  denyWrite?: Array<string>
+}
+
+export type SandboxNetworkConfig = {
+  allowedDomains?: Array<string>
+  deniedDomains?: Array<string>
+}
+
+export type SandboxConfig = {
+  enabled?: boolean
+  failIfUnavailable?: boolean
+  filesystem?: SandboxFilesystemConfig
+  network?: SandboxNetworkConfig
+}
+
+export type ClassifierConfig = {
+  enabled?: boolean
+  model?: string
+  failClosed?: boolean
+  maxConsecutiveDenials?: number
+  maxTotalDenials?: number
+  twoStage?: boolean
+}
+
 export type PermissionConfig =
   | {
       __originalKeys?: Array<string>
@@ -1639,7 +1667,21 @@ export type PermissionConfig =
       lsp?: PermissionRuleConfig
       doom_loop?: PermissionActionConfig
       skill?: PermissionRuleConfig
-      [key: string]: PermissionRuleConfig | Array<string> | PermissionActionConfig | undefined
+      mode?: "default" | "acceptEdits" | "plan" | "auto" | "bypass"
+      sandbox?: SandboxConfig
+      classifier?: ClassifierConfig
+      [key: string]:
+        | PermissionRuleConfig
+        | Array<string>
+        | PermissionActionConfig
+        | "default"
+        | "acceptEdits"
+        | "plan"
+        | "auto"
+        | "bypass"
+        | SandboxConfig
+        | ClassifierConfig
+        | undefined
     }
   | PermissionActionConfig
 
@@ -4079,6 +4121,7 @@ export type SessionCreateData = {
     contextWatermark?: string
     title?: string
     permission?: PermissionRuleset
+    permissionMode?: string
     workspaceID?: string
   }
   path?: never
