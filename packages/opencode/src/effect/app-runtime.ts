@@ -8,6 +8,7 @@ import { Auth } from "@/auth"
 import { Account } from "@/account/account"
 import { Config } from "@/config"
 import * as Sandbox from "@/sandbox/service"
+import * as Classifier from "@/permission/classifier"
 import { Git } from "@/git"
 import { Ripgrep } from "@/file/ripgrep"
 import { File } from "@/file"
@@ -86,6 +87,7 @@ export const AppLayer = Layer.suspend(() =>
     Question.defaultLayer,
     Permission.defaultLayer,
     Sandbox.defaultLayer,
+    Classifier.defaultLayer,
     Todo.defaultLayer,
     Session.defaultLayer,
     SessionStatus.defaultLayer,
