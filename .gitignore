@@ -94,3 +94,7 @@ pdfparse-mcp/
 # Local shell backups (may contain internal endpoint/token references)
 start-integrated.sh.bak.*
 *.bak
+
+# MiMo-Code local config (internal LLM proxy endpoints + env-name references)
+.mimocode/mimocode.jsonc
+.mimocode/plans/
