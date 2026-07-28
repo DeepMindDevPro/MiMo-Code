@@ -44,6 +44,20 @@ Our core development focus is the **TUI** (terminal UI) implementation in `packa
 4. 非常规分析（语义化接口覆盖不到的）：用 `Bash` + `python` + `openpyxl`，`recon` 报告已给足列名/合并区域等"地图"。
 5. excelparse MCP 走本地 python3 + openpyxl，无外部 API 调用，无费用。
 
+## 网页访问处理流程
+
+当用户要求访问网页 / 抓取 URL / 查看某网站内容时，按以下三层路由处理：
+
+1. **默认用 `webfetch`**（本地、免费、快）。它做静态 HTML 抓取 + defuddle 主内容提取（去 nav/sidebar/ads），返回 clean markdown + 结构化 metadata（title/author/published 等）。90% 的服务端渲染页面这一步就够了。
+2. **收到 SPA 信号则切换浏览器**：若 `webfetch` 返回的 `metadata` 含 `{rendered: false, reason: "spa_detected"}`（说明页面是客户端渲染的 SPA，静态 HTML 无正文），**不要重试 webfetch**（同 URL 会返回同样空结果）。改用已集成的 playwright 浏览器工具：
+   - `playwright_browser_navigate` 打开 URL → `playwright_browser_snapshot` 读渲染后的 accessibility tree（文本，免视觉模型）
+   - 需要自定义等待/滚动/执行 JS 时用 `playwright_browser_run_code_unsafe`
+   - 需要截图用 `playwright_browser_take_screenshot`
+3. **PDF 用 `pdfparse_parse`**（见上方「PDF 处理流程」），不要用 webfetch 抓 PDF（utf8 乱码）。
+4. **联网搜索用 `websearch`**（mimo 后端 > Exa MCP > 兜底），不是 webfetch。
+
+判断顺序：用户给 URL → webfetch →（SPA 信号）→ playwright 浏览器工具。不要跳过 webfetch 直接上浏览器（慢 10-50×），也不要在收到 spa_detected 后还重试 webfetch。
+
 ## Style Guide
 
 ### General Principles

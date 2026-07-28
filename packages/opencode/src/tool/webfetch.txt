@@ -1,13 +1,17 @@
-- Fetches content from a specified URL
-- Takes a URL and optional format as input
-- Fetches the URL content, converts to requested format (markdown by default)
-- Returns the content in the specified format
-- Use this tool when you need to retrieve and analyze web content
+- Fetches content from a specified URL and extracts the main readable content (boilerplate/nav/ads removed)
+- Takes a URL and optional format as input (markdown by default)
+- Uses main-content extraction on static HTML; returns clean markdown plus structured metadata (title/author/published/etc.)
+- Use this tool FIRST for web pages — it is fast and works for most server-rendered pages
 
 Usage notes:
-  - IMPORTANT: if another tool is present that offers better web fetching capabilities, is more targeted to the task, or has fewer restrictions, prefer using that tool instead of this one.
   - The URL must be a fully-formed valid URL
   - HTTP URLs will be automatically upgraded to HTTPS
   - Format options: "markdown" (default), "text", or "html"
   - This tool is read-only and does not modify any files
   - Results may be summarized if the content is very large
+
+SPA / client-side rendered pages:
+  - This tool does NOT execute JavaScript. On a client-side rendered SPA (React/Vue/lit web components, Vite apps) or an anti-bot gate page (e.g. "Sina Visitor System"), static extraction returns little readable content.
+  - When that happens, the result metadata carries `{rendered: false, reason: "spa_detected"}` and the output tells you the page needs browser rendering.
+  - If you receive that signal, STOP retrying webfetch and switch to the playwright browser tools: call `playwright_browser_navigate` with the URL, then `playwright_browser_snapshot` (text accessibility tree) to read the rendered page. For custom extraction logic (wait for a specific element, scroll, run JS), use `playwright_browser_run_code_unsafe`.
+  - Do not call webfetch again on the same URL after an spa_detected signal — it will return the same empty result.
