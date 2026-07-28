@@ -100,4 +100,21 @@ describe("tool.webfetch", () => {
       },
     )
   })
+
+  test("extracts main content and metadata from html via defuddle", async () => {
+    const html = `<!DOCTYPE html><html><head><title>Test Page Title</title></head><body><nav><a>Home</a><a>About</a></nav><article><h1>Hello World</h1><p>This is the main content body for defuddle extraction.</p></article><footer>Copyright 2026</footer></body></html>`
+    await withFetch(
+      () => new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } }),
+      async (url) => {
+        await Instance.provide({
+          directory: projectRoot,
+          fn: async () => {
+            const result = await exec({ url: new URL("/page.html", url).toString(), format: "markdown" })
+            expect(result.output).toContain("This is the main content body for defuddle extraction.")
+            expect(result.metadata).toHaveProperty("title")
+          },
+        })
+      },
+    )
+  })
 })
