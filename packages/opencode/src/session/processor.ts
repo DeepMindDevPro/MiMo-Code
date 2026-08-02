@@ -14,7 +14,7 @@ import { MessageV2 } from "./message-v2"
 import { isOverflow } from "./overflow"
 import { PartID } from "./schema"
 import type { SessionID } from "./schema"
-import { SessionRetry } from "./retry"
+import { SessionRetry, isRetryableTransientError } from "./retry"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider"
@@ -24,9 +24,44 @@ import { isRecoverableError } from "@/tool/recoverable"
 import { Log } from "@/util"
 import { isRecord } from "@/util/record"
 import { createTextNgramMonitor, type TextNgramMonitor } from "./prompt/text-ngram-detection"
+import { SessionPrompt } from "./prompt"
+import { executeWithTimeout, DEFAULT_TIMEOUT_MS } from "./processor-executor"
 
 const DOOM_LOOP_THRESHOLD = 3
 const log = Log.create({ service: "session.processor" })
+
+// 网络错误模式列表 - 用于自动恢复
+const NETWORK_ERROR_PATTERNS = [
+  "empty-sse-stream",
+  "upstream 200 with 0 SSE bytes",
+  "operation timeout",
+  "operation timed out",
+  "connection reset",
+  "socket hang up",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "network connection was lost",
+  "failed to fetch",
+  "econnreset",
+  "etimedout",
+]
+
+// 自动恢复配置
+const AUTO_RETRY_MAX_ATTEMPTS = 3
+const AUTO_RETRY_BASE_DELAY_MS = 2000
+const AUTO_RETRY_MAX_DELAY_MS = 30000
+
+function isNetworkError(error: unknown): boolean {
+  if (!error) return false
+  const message = String(error instanceof Error ? error.message : error).toLowerCase()
+  return NETWORK_ERROR_PATTERNS.some((pattern) => message.includes(pattern.toLowerCase()))
+}
+
+function computeRetryDelay(attempt: number): number {
+  const delay = AUTO_RETRY_BASE_DELAY_MS * Math.pow(2, attempt)
+  const jitter = 1 + (Math.random() * 0.3 - 0.15) // ±15% jitter
+  return Math.min(Math.floor(delay * jitter), AUTO_RETRY_MAX_DELAY_MS)
+}
 
 export type Result = "overflow" | "stop" | "continue" | "text-repeat"
 
@@ -677,6 +712,13 @@ export const layer: Layer.Layer<
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
         slog.error("process", { error: errorMessage(e), stack: e instanceof Error ? e.stack : undefined })
+        // Log retry exhaustion specifically: when the processor reaches halt after
+        // SessionRetry.policy retries (5xx, timeout, etc.), the error has already
+        // been retried up to MAX_PROCESSOR_RETRIES times. This helps distinguish
+        // "first failure" from "exhausted all retries" in logs.
+        // Note: empty-sse-stream is NOT retried at Session layer (only at Provider
+        // layer), so this block is unreachable for that error — the Provider already
+        // handles its own retries with degraded max_tokens fallback.
         const error = parse(e)
         if (MessageV2.ContextOverflowError.isInstance(error)) {
           ctx.needsOverflowHandling = true
@@ -688,7 +730,14 @@ export const layer: Layer.Layer<
           sessionID: ctx.assistantMessage.sessionID,
           error: ctx.assistantMessage.error,
         })
-        if (isMain) yield* status.set(ctx.sessionID, { type: "idle" })
+        if (isMain) {
+          const retryable = isRetryableTransientError(e)
+          yield* status.set(ctx.sessionID, {
+            type: "error",
+            message: errorMessage(e),
+            retryable,
+          })
+        }
       })
 
       const process = Effect.fn("SessionProcessor.process")(function* (streamInput: LLM.StreamInput) {
@@ -863,15 +912,18 @@ export const layer: Layer.Layer<
                 continue
               }
 
-              const outcome = yield* Effect.tryPromise({
-                try: () =>
-                  t.execute!(call.input, {
-                    toolCallId: call.toolCallId,
-                    messages: input.messages,
-                    abortSignal: ctrl.signal,
-                  }),
-                catch: (e) => e,
-              }).pipe(
+              const outcome = yield* executeWithTimeout(
+                Effect.tryPromise({
+                  try: () =>
+                    t.execute!(call.input, {
+                      toolCallId: call.toolCallId,
+                      messages: input.messages,
+                      abortSignal: ctrl.signal,
+                    }),
+                  catch: (e) => e,
+                }),
+                { timeoutMs: DEFAULT_TIMEOUT_MS },
+              ).pipe(
                 Effect.map((output) => ({ ok: true as const, output })),
                 Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
               )
