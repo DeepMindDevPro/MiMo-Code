@@ -403,6 +403,25 @@ const InfoSchema = Schema.Struct({
         description:
           "Max mode (experimental): the 'max' agent runs N parallel reasoning candidates each step, picks the best via a judge call, and executes only the winner.",
       }),
+      parallelToolExecution: Schema.optional(
+        Schema.Struct({
+          enabled: Schema.optional(Schema.Boolean).annotate({
+            description: "Enable parallel tool execution (default: false)",
+          }),
+          maxConcurrency: Schema.optional(PositiveInt).annotate({
+            description: "Maximum number of tools to execute in parallel (default: 3)",
+          }),
+          timeoutMs: Schema.optional(PositiveInt).annotate({
+            description: "Timeout in milliseconds for each tool execution (default: 30000)",
+          }),
+          analyzeDependencies: Schema.optional(Schema.Boolean).annotate({
+            description: "Analyze tool dependencies before parallel execution (default: true)",
+          }),
+        }),
+      ).annotate({
+        description:
+          "Parallel tool execution configuration: allows tools to be executed concurrently based on maxConcurrency setting.",
+      }),
     }),
   ),
   workflow: Schema.optional(

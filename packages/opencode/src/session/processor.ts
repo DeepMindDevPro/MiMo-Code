@@ -25,7 +25,23 @@ import { Log } from "@/util"
 import { isRecord } from "@/util/record"
 import { createTextNgramMonitor, type TextNgramMonitor } from "./prompt/text-ngram-detection"
 import { SessionPrompt } from "./prompt"
-import { executeWithTimeout, DEFAULT_TIMEOUT_MS } from "./processor-executor"
+import { executeWithTimeout, DEFAULT_TIMEOUT_MS, type ParallelExecuteOptions } from "./processor-executor"
+
+export interface ParallelConfig {
+  enabled: boolean
+  maxConcurrency: number
+  timeoutMs: number
+  analyzeDependencies: boolean
+}
+
+function getParallelConfig(config: { experimental?: { parallelToolExecution?: { enabled?: boolean; maxConcurrency?: number; timeoutMs?: number; analyzeDependencies?: boolean } } }): ParallelConfig {
+  return {
+    enabled: config.experimental?.parallelToolExecution?.enabled ?? false,
+    maxConcurrency: config.experimental?.parallelToolExecution?.maxConcurrency ?? 3,
+    timeoutMs: config.experimental?.parallelToolExecution?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    analyzeDependencies: config.experimental?.parallelToolExecution?.analyzeDependencies ?? true,
+  }
+}
 
 const DOOM_LOOP_THRESHOLD = 3
 const log = Log.create({ service: "session.processor" })
@@ -813,8 +829,10 @@ export const layer: Layer.Layer<
       const replay = Effect.fn("SessionProcessor.replay")(function* (input: ReplayInput) {
         slog.info("replay", { toolCalls: input.toolCalls.length, finish: input.finishReason })
         ctx.needsOverflowHandling = false
-        ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
+        const cfg = yield* config.get()
+        ctx.shouldBreak = cfg.experimental?.continue_loop_on_deny !== true
 
+        const parallelConfig: ParallelConfig = getParallelConfig(cfg)
         const ctrl = new AbortController()
 
         const emptyUsage = {
@@ -922,7 +940,7 @@ export const layer: Layer.Layer<
                     }),
                   catch: (e) => e,
                 }),
-                { timeoutMs: DEFAULT_TIMEOUT_MS },
+                { timeoutMs: parallelConfig.timeoutMs },
               ).pipe(
                 Effect.map((output) => ({ ok: true as const, output })),
                 Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
