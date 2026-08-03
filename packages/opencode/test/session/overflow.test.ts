@@ -576,9 +576,13 @@ describe("usable", () => {
   })
 
   test("GLM-5.2 1M shared window: usable = 1M - 131072 - 20000", () => {
-    // GLM-5.2 shared context design: input+output share 1M window.
-    // maxOutputTokens(glm52) = 131072 (official hard cap, > LARGE_OUTPUT_THRESHOLD 50K)
-    //   → outputReserve = full 131072 (not capped at 20K)
+    // GLM-5.2 官方规格 (2026-07-31):
+    // - 上下文窗口: 1,048,576 (1M)
+    // - 最大输出: 131,072 (128K)
+    // - 共享窗口: input + output 共用 1M
+    //
+    // maxOutputTokens(glm52) = 131072 (官方最大输出)
+    //   → outputReserve = full 131072 (> LARGE_OUTPUT_THRESHOLD=50000)
     // reserved = min(20K, 131072) = 20K
     // input is undefined → use context branch
     // usable = 1,000,000 - 131,072 - 20,000 = 848,928
@@ -591,21 +595,23 @@ describe("usable", () => {
     expect(usable({ cfg, model })).toBe(848_928)
   })
 
-  test("GLM-5.2 fallback (limit.output=0) still reserves 131072 for output", () => {
-    // When models.dev data is missing, maxOutputTokens falls back to 131_072.
-    // usable must still subtract the full 131072 reserve, not 20K.
+  test("GLM-5.2 fallback (limit.output=0) reserves 131072 for output", () => {
+    // When models.dev data is missing, maxOutputTokens falls back to 131072
+    // (GLM52_OUTPUT_TOKEN_MAX constant, matching official 128K spec).
+    // usable must subtract the full 131072 reserve, not 20K.
     const model: Provider.Model = {
       ...createModel({ context: 1_000_000, output: 0 }),
       id: ModelID.make("glm-5.2"),
       providerID: ProviderID.make("glm52"),
     }
     const cfg = mockCfg()
-    expect(usable({ cfg, model })).toBe(848_928) // same as explicit 131072
+    expect(usable({ cfg, model })).toBe(848_928) // 1M - 131072 - 20000 = 848928
   })
 
   test("GLM-5.2 isOverflow triggers at 848928 input tokens (no headroom bug)", () => {
     // Regression: ensure compaction triggers right at the usable boundary,
     // so the next API call always has room for output (no API 400).
+    // usable = 848928, overflow at boundary.
     const model: Provider.Model = {
       ...createModel({ context: 1_000_000, output: 131_072 }),
       id: ModelID.make("glm-5.2"),

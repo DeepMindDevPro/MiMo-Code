@@ -45,8 +45,6 @@ export const WebFetchTool = Tool.define(
 
           const timeout = Math.min((params.timeout ?? DEFAULT_TIMEOUT / 1000) * 1000, MAX_TIMEOUT)
 
-          console.log(`[webfetch] start url=${params.url} format=${params.format} timeout=${timeout}ms`)
-
           let acceptHeader = "*/*"
           switch (params.format) {
             case "markdown":
@@ -83,19 +81,16 @@ export const WebFetchTool = Tool.define(
           )
 
           if (!response.ok) {
-            console.log(`[webfetch] fetch_failed status=${response.status} ${response.statusText}`)
             throw new Error(`Request failed: ${response.status} ${response.statusText}`)
           }
 
           const contentLength = response.headers.get("content-length")
           if (contentLength && parseInt(contentLength) > MAX_RESPONSE_SIZE) {
-            console.log(`[webfetch] too_large content-length=${contentLength}`)
             throw new Error("Response too large (exceeds 5MB limit)")
           }
 
           const arrayBuffer = yield* Effect.promise(() => response.arrayBuffer())
           if (arrayBuffer.byteLength > MAX_RESPONSE_SIZE) {
-            console.log(`[webfetch] too_large actual=${arrayBuffer.byteLength}`)
             throw new Error("Response too large (exceeds 5MB limit)")
           }
 
@@ -103,12 +98,7 @@ export const WebFetchTool = Tool.define(
           const mime = contentType.split(";")[0]?.trim().toLowerCase() || ""
           const title = `${params.url} (${contentType})`
 
-          console.log(
-            `[webfetch] fetched status=${response.status} bytes=${arrayBuffer.byteLength} mime=${mime}`,
-          )
-
           if (isImageAttachment(mime)) {
-            console.log(`[webfetch] image_attachment mime=${mime}`)
             const base64Content = Buffer.from(arrayBuffer).toString("base64")
             return {
               title,
@@ -130,13 +120,11 @@ export const WebFetchTool = Tool.define(
 
           // Non-HTML (plain text, json, svg, xml): return as-is, no extraction.
           if (!isHtml) {
-            console.log(`[webfetch] non_html_passthrough mime=${mime} len=${content.length}`)
             return { output: content, title, metadata: {} }
           }
 
           // html format: caller wants original structure, skip extraction.
           if (params.format === "html") {
-            console.log(`[webfetch] html_passthrough len=${content.length}`)
             return { output: content, title, metadata: {} }
           }
 
@@ -170,10 +158,6 @@ export const WebFetchTool = Tool.define(
           // strippedLen=207 (iframe tag chars) wrongly passes the 200 threshold.
           const wordCount = typeof extracted.metadata.wordCount === "number" ? extracted.metadata.wordCount : 0
 
-          console.log(
-            `[webfetch] defuddle_done strippedLen=${strippedLen} wordCount=${wordCount} metaKeys=${Object.keys(extracted.metadata).length} spaMarker=${hasSpaMarker} webComponent=${hasWebComponentShell} fallbackOnly=${isFallbackOnly}`,
-          )
-
           // Fire when: (a) near-empty + SPA marker, (b) near-empty alone (<50),
           // (c) content is just a mount-fallback notice, or
           // (d) defuddle reports near-zero natural-language words — covers SPA
@@ -196,7 +180,6 @@ export const WebFetchTool = Tool.define(
                     : wordCount < 10
                       ? "no_prose"
                       : "spa_marker"
-            console.log(`[webfetch] signal_fired reason=spa_detected branch=${branch} extractedLen=${strippedLen} wordCount=${wordCount}`)
             return {
               output:
                 "Page appears to be a client-side rendered SPA or an anti-bot gate page; static extraction returned little readable content. Use the playwright browser tools (e.g. browser_navigate) to render and read it.",
@@ -209,7 +192,6 @@ export const WebFetchTool = Tool.define(
             }
           }
 
-          console.log(`[webfetch] return_markdown len=${extracted.markdown.length} format=${params.format}`)
           return {
             output: params.format === "text" ? markdownToText(extracted.markdown) : extracted.markdown,
             title,
@@ -237,12 +219,8 @@ async function extractMainContent(html: string, url: string): Promise<Extracted>
     if (result.published) metadata.published = result.published
     if (result.wordCount) metadata.wordCount = result.wordCount
     if (result.language) metadata.language = result.language
-    console.log(
-      `[webfetch] defuddle_ok wordCount=${result.wordCount ?? "?"} title=${result.title ? "yes" : "no"} site=${result.site ?? "?"}`,
-    )
     return { markdown, metadata }
   } catch (e) {
-    console.log(`[webfetch] defuddle_fail err=${(e as Error).message.slice(0, 120)} — fallback to raw`)
     // Malformed HTML or defuddle failure: fall back to raw content so the
     // tool never returns nothing.
     return { markdown: html, metadata: {} }

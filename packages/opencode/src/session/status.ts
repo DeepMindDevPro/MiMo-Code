@@ -11,6 +11,10 @@ export const Info = z
       type: z.literal("idle"),
     }),
     z.object({
+      type: z.literal("running"),
+      time: z.number(),
+    }),
+    z.object({
       type: z.literal("retry"),
       attempt: z.number(),
       message: z.string(),
@@ -19,6 +23,11 @@ export const Info = z
     z.object({
       type: z.literal("busy"),
       message: z.string().optional(),
+    }),
+    z.object({
+      type: z.literal("error"),
+      message: z.string(),
+      retryable: z.boolean().default(true),
     }),
   ])
   .meta({

@@ -179,6 +179,7 @@ describe("ProviderTransform.maxOutputTokens", () => {
   })
 
   test("falls back to 131072 for glm52 when limit.output is 0", () => {
+    // GLM-5.2 官方最大输出 = 131072 (128K)
     expect(
       ProviderTransform.maxOutputTokens({
         ...baseModel,
@@ -189,7 +190,10 @@ describe("ProviderTransform.maxOutputTokens", () => {
     ).toBe(131_072)
   })
 
-  test("glm52 fallback (131072) differs from mimo fallback (128000)", () => {
+  test("glm52 fallback (131072) equals official spec, differs from mimo (128000)", () => {
+    // GLM-5.2 官方最大输出 = 131072 (128K)
+    // MiMo 最大输出 = 128000
+    // 两者都很大但不同（GLM52=128K, MIMO=128K 原始值）
     const glm = ProviderTransform.maxOutputTokens({
       ...baseModel,
       id: ModelID.make("glm-5.2"),
@@ -201,8 +205,8 @@ describe("ProviderTransform.maxOutputTokens", () => {
       id: ModelID.make("mimo-auto"),
       providerID: ProviderID.make("mimo"),
     })
-    expect(glm).toBe(131_072)
-    expect(mimo).toBe(128_000)
+    expect(glm).toBe(131_072)  // GLM-5.2 官方 128K
+    expect(mimo).toBe(128_000) // MiMo 128K
     expect(glm).not.toBe(mimo)
   })
 

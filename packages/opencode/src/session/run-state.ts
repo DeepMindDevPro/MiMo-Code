@@ -1,10 +1,44 @@
 import { EffectLogger, InstanceState } from "@/effect"
 import { Runner } from "@/effect"
-import { Effect, Layer, Scope, Context } from "effect"
+import { Cause, Effect, Layer, Scope, Context } from "effect"
 import * as Session from "./session"
 import { MessageV2 } from "./message-v2"
 import { SessionID } from "./schema"
 import { SessionStatus } from "./status"
+
+// 网络错误模式列表 - 用于自动恢复
+const NETWORK_ERROR_PATTERNS = [
+  "empty-sse-stream",
+  "upstream 200 with 0 SSE bytes",
+  "operation timeout",
+  "operation timed out",
+  "connection reset",
+  "socket hang up",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "econnreset",
+  "etimedout",
+  "network connection was lost",
+  "failed to fetch",
+  "aborted",
+]
+
+// 自动恢复配置
+const AUTO_RETRY_MAX_ATTEMPTS = 3
+const AUTO_RETRY_BASE_DELAY_MS = 2000
+const AUTO_RETRY_MAX_DELAY_MS = 30000
+
+function isNetworkError(error: unknown): boolean {
+  if (!error) return false
+  const message = String(error instanceof Error ? error.message : error).toLowerCase()
+  return NETWORK_ERROR_PATTERNS.some((pattern) => message.includes(pattern.toLowerCase()))
+}
+
+function computeRetryDelay(attempt: number): number {
+  const delay = AUTO_RETRY_BASE_DELAY_MS * Math.pow(2, attempt)
+  const jitter = 1 + (Math.random() * 0.3 - 0.15)
+  return Math.min(Math.floor(delay * jitter), AUTO_RETRY_MAX_DELAY_MS)
+}
 
 export interface Interface {
   readonly assertNotBusy: (sessionID: SessionID) => Effect.Effect<void>
@@ -98,10 +132,7 @@ export const layer = Layer.effect(
       yield* existing.cancel
     })
 
-    const cancelActor = Effect.fn("SessionRunState.cancelActor")(function* (
-      sessionID: SessionID,
-      agentID: string,
-    ) {
+    const cancelActor = Effect.fn("SessionRunState.cancelActor")(function* (sessionID: SessionID, agentID: string) {
       const key = runnerKey(sessionID, agentID)
       const data = yield* InstanceState.get(state)
       const existing = data.runners.get(key)
@@ -115,7 +146,54 @@ export const layer = Layer.effect(
       onInterrupt: Effect.Effect<MessageV2.WithParts>,
       work: Effect.Effect<MessageV2.WithParts>,
     ) {
-      return yield* (yield* runner(sessionID, agentID, onInterrupt)).ensureRunning(work)
+      const r = yield* runner(sessionID, agentID, onInterrupt)
+      let lastError: unknown
+      for (let attempt = 0; attempt <= AUTO_RETRY_MAX_ATTEMPTS; attempt++) {
+        try {
+          const result = yield* r.ensureRunning(work).pipe(
+            Effect.timeout("15 minutes"),
+            Effect.exit,
+            Effect.flatMap((exit) =>
+              exit._tag === "Success"
+                ? Effect.succeed(exit.value)
+                : exit._tag === "Failure" &&
+                  exit.cause?._tag === "Fail" &&
+                  typeof exit.cause.error?.message === "string" &&
+                  exit.cause.error.message.includes("timed out")
+                  ? Effect.gen(function* () {
+                      yield* Effect.logDebug("ensureRunning timed out, interrupting runner", {
+                        sessionID,
+                        agentID,
+                        attempt: attempt + 1,
+                      })
+                      yield* r.cancel()
+                      throw new Error("ensureRunning timed out after 15 minutes")
+                    })
+                  : Effect.fail(Cause.unsafeStripNullable(exit.cause)),
+            ),
+          )
+          return result
+        } catch (e) {
+          lastError = e
+          if (!isNetworkError(e)) {
+            throw e
+          }
+          if (attempt >= AUTO_RETRY_MAX_ATTEMPTS) {
+            throw lastError
+          }
+          const delay = computeRetryDelay(attempt)
+          yield* Effect.logDebug("network error detected, auto-retry", {
+            sessionID,
+            agentID,
+            attempt: attempt + 1,
+            maxAttempts: AUTO_RETRY_MAX_ATTEMPTS,
+            delayMs: delay,
+            error: String(e).slice(0, 80),
+          })
+          yield* Effect.sleep(delay)
+        }
+      }
+      throw lastError
     })
 
     const startShell = Effect.fn("SessionRunState.startShell")(function* (

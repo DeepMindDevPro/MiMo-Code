@@ -19,6 +19,7 @@ import type { JSONSchema7 } from "@ai-sdk/provider"
 import { SessionPrune } from "./prune"
 import { SessionCheckpoint } from "./checkpoint"
 import { SessionCompaction } from "./compaction"
+import { SessionMicrocompact } from "./microcompact"
 import { computeLastMessageInfo } from "./last-message-info"
 import { pressureLevel, isOverflow as overflowCheck } from "./overflow"
 import { Config } from "@/config"
@@ -2192,6 +2193,14 @@ NOTE: At any point in time through this workflow you should feel free to ask the
 
           invalidContinuations++
           yield* slog.info("auto-continuing invalid output", { attempt: invalidContinuations, reason: input.reason })
+          // Exponential backoff before re-prompting: 1s, 2s, 4s, 8s (±10% jitter).
+          // Without this, invalid-output retries fire back-to-back with zero delay,
+          // hammering an already-struggling upstream. Inspired by Codex's backoff()
+          // and Claude-code's getRetryDelay(). Capped at 8s since we only have 4
+          // retries max — the goal is to give upstream a brief breather, not stall.
+          const backoffMs = Math.min(1000 * Math.pow(2, invalidContinuations - 1), 8000)
+          const jitter = 0.9 + Math.random() * 0.2
+          yield* Effect.sleep(`${Math.floor(backoffMs * jitter)} millis`)
           const msg = yield* sessions.updateMessage({
             id: MessageID.ascending(),
             role: "user" as const,
@@ -2656,6 +2665,29 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 agentID: lastUser.agentID,
               })
               .pipe(Effect.ignore)
+          }
+
+          // Real-time microcompact: trigger when user returns after idle gap
+          // OR when context pressure is high to free context space without LLM summarization overhead.
+          if (!isBoundedComputation) {
+            const timeTrigger = SessionMicrocompact.shouldTriggerTimeBasedMC(msgs)
+            const contextTokens = lastFinished?.tokens.input
+            const smartTrigger = SessionMicrocompact.shouldTriggerSmartMC(msgs, contextTokens)
+
+            const shouldRun = timeTrigger.trigger || smartTrigger.trigger
+            if (shouldRun) {
+              const keepRecent = SessionMicrocompact.getTimeBasedMCConfig().keepRecent
+              const result = yield* Effect.promise(() =>
+                SessionMicrocompact.runMicrocompact({ sessionID, agentID: "main", keepRecent })
+              )
+              const triggerReason = timeTrigger.trigger ? "idle_gap" : smartTrigger.reason
+              slog.info("microcompact triggered", {
+                reason: triggerReason,
+                gapMinutes: timeTrigger.gapMinutes,
+                savings: smartTrigger.savings,
+                cleared: result.cleared,
+              })
+            }
           }
 
           if (

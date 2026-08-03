@@ -24,6 +24,11 @@ function isTransientError(error: unknown): boolean {
   return TRANSIENT_MESSAGES.some((m) => message.includes(m))
 }
 
+function withJitter(ms: number): number {
+  const jitter = 0.9 + Math.random() * 0.2
+  return Math.floor(ms * jitter)
+}
+
 export async function retry<T>(fn: () => Promise<T>, options: RetryOptions = {}): Promise<T> {
   const { attempts = 3, delay = 500, factor = 2, maxDelay = 10000, retryIf = isTransientError } = options
 
@@ -34,7 +39,7 @@ export async function retry<T>(fn: () => Promise<T>, options: RetryOptions = {})
     } catch (error) {
       lastError = error
       if (attempt === attempts - 1 || !retryIf(error)) throw error
-      const wait = Math.min(delay * Math.pow(factor, attempt), maxDelay)
+      const wait = withJitter(Math.min(delay * Math.pow(factor, attempt), maxDelay))
       await new Promise((resolve) => setTimeout(resolve, wait))
     }
   }

@@ -18,6 +18,7 @@ import * as Session from "./session"
 import { MessageV2 } from "./message-v2"
 import { SessionID, MessageID, PartID } from "./schema"
 import { Log, Token } from "../util"
+import { COMPACTABLE_TOOL_NAMES } from "./microcompact"
 import { Effect, Layer, Deferred, Context, Scope } from "effect"
 import { makeRuntime } from "@/effect/run-service"
 import type { ActorPromptOps } from "@/tool/actor"
@@ -153,26 +154,8 @@ const TAIL_MIN_TEXT_BLOCK_MESSAGES = 5
 // Rebuild-time microcompact (see
 // docs/superpowers/specs/2026-06-03-rebuild-tail-microcompact-design.md).
 //
-// After computing the boundary, msgs strictly newer than the boundary
-// survive into the rebuild context. Their tool_use parts are kept (so the
-// LLM still sees what action was taken), but for tools in this whitelist
-// the tool_result content is replaced with a placeholder. Result is either
-// large-and-regeneratable (read/bash/grep/glob/webfetch/websearch) or
-// essentially a "done" confirmation (edit/write/multiedit). Tools NOT here
-// carry state the LLM references later (actor/task/question/skill/memory).
-const COMPACTABLE_TOOL_NAMES = new Set<string>([
-  "read",
-  "bash",
-  "grep",
-  "glob",
-  "webfetch",
-  "websearch",
-  "edit",
-  "write",
-  "multiedit",
-  "apply_patch",
-  "codesearch",
-])
+// COMPACTABLE_TOOL_NAMES is now imported from microcompact.ts
+// See microcompact.ts for the full list and documentation.
 
 function estimateMessageTokens(m: { parts: Array<{ type: string; [k: string]: unknown }> }): number {
   // Same estimator used elsewhere in checkpoint.ts (Token.estimate over JSON).

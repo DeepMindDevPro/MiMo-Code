@@ -16,11 +16,13 @@ import { SystemPrompt } from "./system"
 import { Permission } from "@/permission"
 import { PermissionID } from "@/permission/schema"
 import { Bus } from "@/bus"
+import { SessionStatus } from "@/session/status"
 import { Wildcard, ToolCompat } from "@/util"
 import { asSchema } from "@ai-sdk/provider-utils"
 import { SessionID } from "@/session/schema"
 import * as Session from "@/session/session"
 import { migrateProjectMemory } from "./checkpoint-paths"
+import { createGlm52ThinkSplitter, type StreamPartLike } from "./glm52-think-split"
 import { ProjectID } from "@/project/schema"
 import { Auth } from "@/auth"
 import { Installation } from "@/installation"
@@ -61,21 +63,22 @@ export function isTransientCapacityError(error: unknown): boolean {
 /**
  * Persistent-retry schedule with exponential backoff.
  *
- * Exponential backoff 500ms × 2 (i.e. 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256s),
- * each individual delay capped at 5 minutes, total attempts capped at 10.
+ * Exponential backoff 500ms × 2 (i.e. 0.5, 1, 2, 4, 8s),
+ * each individual delay capped at 5 minutes, total attempts capped at 3.
  *
- * Worst-case total = 11 attempts × chunkTimeout + cumulative backoff
- *                  ≈ 11 × 8min + 9min ≈ 97 min (with DEFAULT_CHUNK_TIMEOUT = 8min).
+ * Worst-case total = 4 attempts × chunkTimeout + cumulative backoff
+ *                  ≈ 4 × 8min + 0.5min ≈ 33 min (with DEFAULT_CHUNK_TIMEOUT = 8min).
  *
- * Intentionally NOT capped via Schedule.upTo() — retry persistence under
- * brief upstream outages is the design goal. Bounding per-attempt latency
- * via chunkTimeout is the primary lever for hang-time control.
+ * Intentional reduction from 10 → 3 recurs to avoid excessive total retry time.
+ * Session-layer retry (MAX_PROCESSOR_RETRIES=3) provides additional resilience.
+ * Global stream timeout (15min in processor) provides ultimate upper bound.
+ * HTTP layer (3 retries) provides first-line defense.
  */
 export const persistentRetrySchedule = Schedule.exponential("500 millis", 2).pipe(
   Schedule.modifyDelay((_, delay) =>
     Effect.succeed(Duration.isLessThanOrEqualTo(delay, Duration.minutes(5)) ? delay : Duration.minutes(5)),
   ),
-  Schedule.both(Schedule.recurs(10)),
+  Schedule.both(Schedule.recurs(3)),
 )
 
 /**
@@ -549,7 +552,26 @@ const live: Layer.Layer<
         messageID: input.user.id,
         msgCount: messages.length,
         toolCount: Object.keys(tools).length,
+        modelProvider: input.model.providerID,
+        modelID: input.model.id,
       })
+
+      // Always log for GLM-5.2 to help debug (no condition check)
+      const isGLM52 = input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway"
+      const debugEnabled = process.env.MIMOCODE_DEBUG_GLM52_RESPONSE === "1"
+      if (isGLM52 || debugEnabled) {
+        log.info(`[glm52-debug] model=${input.model.id} provider=${input.model.providerID} debug=${debugEnabled}`, {
+          modelID: input.model.id,
+          providerID: input.model.providerID,
+          providerNpm: input.model.api.npm,
+          temperature: params.temperature,
+          maxOutputTokens: params.maxOutputTokens,
+          optionsKeys: Object.keys(params.options || {}),
+          options: JSON.stringify(params.options || {}).slice(0, 1000),
+          msgCount: messages.length,
+          toolCount: Object.keys(tools).length,
+        })
+      }
 
       return streamText({
         onError(error) {
@@ -611,11 +633,15 @@ const live: Layer.Layer<
         // it runs. Its backoff is also UNCAPPED (delay *= 2 each attempt, capped
         // only by a retry-after header), so the prior default of 10 meant up to
         // ~34 min (2+4+…+1024s) of invisible retrying before the error surfaced.
-        // We keep this layer short (absorb a couple of quick blips) and let the
+        // We keep this layer short (absorb a few quick blips) and let the
         // VISIBLE processor-level SessionRetry.policy own long-haul resilience —
         // it publishes `type: "retry"` so the `[retrying attempt #N]` banner
         // shows, and its per-attempt delay is capped at 30s.
-        maxRetries: input.retries ?? 2,
+        // Bumped from 2→3: the AI SDK's silent retry is the first line of defense
+        // against intermittent upstream proxy issues (GLM-5.2/GPT-5.5 empty-SSE).
+        // 3 silent retries + 10 visible processor retries = 14 total attempts,
+        // giving upstream ~5 min to recover before surfacing the error.
+        maxRetries: input.retries ?? 3,
         messages,
         model: wrapLanguageModel({
           model: language,
@@ -656,13 +682,13 @@ const live: Layer.Layer<
 
             const publishRetryEvent = (error: unknown, nextAttempt: number) =>
               Effect.gen(function* () {
+                const reason = error instanceof Error ? error.message : String(error)
                 log.debug("retry attempt", {
                   sessionID: input.sessionID,
                   messageID: input.user.id,
                   attempt: nextAttempt,
-                  reason: error instanceof Error ? error.message : String(error),
+                  reason,
                 })
-                if (nextAttempt > 10) return
                 const delayMs = Math.min(500 * 2 ** (nextAttempt - 1), 300_000)
                 yield* Effect.promise(() =>
                   Bus.publish(Session.Event.RetryAttempt, {
@@ -670,7 +696,7 @@ const live: Layer.Layer<
                     messageID: input.user.id,
                     attempt: nextAttempt,
                     maxAttempts: 10,
-                    reason: error instanceof Error ? error.message : String(error),
+                    reason,
                     nextDelayMs: delayMs,
                   })
                 )
@@ -692,7 +718,50 @@ const live: Layer.Layer<
               }),
             )
 
-            return Stream.fromAsyncIterable(result.fullStream, (e) => (e instanceof Error ? e : new Error(String(e))))
+            const debuggedStream = Stream.fromAsyncIterable(result.fullStream, (e) =>
+              e instanceof Error ? e : new Error(String(e)),
+            ).pipe(
+              // GLM-5.2 debug: log stream events
+              Stream.tap((event) =>
+                Effect.sync(() => {
+                  if ((input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway") && process.env.MIMOCODE_DEBUG_GLM52_RESPONSE === "1") {
+                    const eventType = "type" in event ? event.type : "unknown"
+                    const textPreview = "text" in event && event.text ? String(event.text).slice(0, 100) : null
+                    const reasoningPreview =
+                      "reasoningText" in event && event.reasoningText ? String(event.reasoningText).slice(0, 100) : null
+                    const toolName = "toolCall" in event && event.toolCall ? event.toolCall.toolName : null
+                    const finishReason = "finishReason" in event ? event.finishReason : null
+                    log.info("[glm52-stream-debug]", {
+                      eventType,
+                      textPreview,
+                      reasoningPreview,
+                      toolName,
+                      finishReason,
+                      finish: "finish" in event ? event.finish : undefined,
+                    })
+                  }
+                }),
+              ),
+            )
+
+            // GLM-5.2 only: the proxy inlines chain-of-thought into the text
+            // stream wrapped in <think>...</think> instead of emitting Anthropic
+            // thinking blocks. Rewrite those inline tags into proper reasoning-*
+            // events so (a) the visible answer isn't polluted and (b) a
+            // pure-<think> turn isn't misclassified as glm52-empty-output. One
+            // splitter instance per stream turn.
+            // Only applies to Anthropic protocol (@ai-sdk/anthropic) — the OpenAI
+            // compatible protocol (@ai-sdk/openai-compatible) returns reasoning
+            // via the reasoning_content field, which the SDK parses natively.
+            if (input.model.providerID === "glm52" && input.model.api.npm === "@ai-sdk/anthropic") {
+              const splitter = createGlm52ThinkSplitter()
+              return debuggedStream.pipe(
+                Stream.flatMap((event) =>
+                  Stream.fromIterable(splitter.split(event as StreamPartLike) as (typeof event)[]),
+                ),
+              )
+            }
+            return debuggedStream
           }),
         ),
       )

@@ -12,6 +12,10 @@ const dir = path.resolve(__dirname, "..")
 
 process.chdir(dir)
 
+const skipModelsFetch = process.env.MODELS_DEV_SKIP_FETCH === "1" || process.argv.includes("--skip-models-fetch")
+if (skipModelsFetch) {
+  process.env.MODELS_DEV_SKIP_FETCH = "1"
+}
 await import("./generate.ts")
 
 import { Script } from "@mimo-ai/script"

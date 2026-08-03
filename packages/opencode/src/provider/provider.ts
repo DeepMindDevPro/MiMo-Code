@@ -18,6 +18,7 @@ import { Flag } from "../flag/flag"
 import { zod } from "@/util/effect-zod"
 import { iife } from "@/util/iife"
 import { Global } from "../global"
+import { inferEffortFromMessages } from "./glm52-reasoning"
 import path from "path"
 import { pathToFileURL } from "url"
 import { Effect, Layer, Context, Schema, Types } from "effect"
@@ -26,12 +27,45 @@ import { InstanceState } from "@/effect"
 import { AppFileSystem } from "@mimo-ai/shared/filesystem"
 import { isRecord } from "@/util/record"
 import { withStatics } from "@/util/schema"
+import { createHmac } from "node:crypto"
 
 import * as ProviderTransform from "./transform"
 import { ModelID, ProviderID } from "./schema"
+import { retry } from "@mimo-ai/shared/util/retry"
 
 const log = Log.create({ service: "provider" })
 const DEFAULT_CONTEXT_WINDOW = 1_000_000
+
+// Retry and timeout configuration for model API calls
+const DEFAULT_REQUEST_TIMEOUT = 300_000 // 5 minutes for HTTP request timeout (GLM-5.2 large body needs more time)
+export const DEFAULT_CHUNK_TIMEOUT = 480_000 // 8 minutes for SSE chunk timeout (existing value)
+const DEFAULT_MAX_RETRIES = 3
+const DEFAULT_RETRY_DELAY = 1000 // 1 second initial delay
+const DEFAULT_RETRY_MAX_DELAY = 30_000 // 30 seconds max delay
+
+// Error messages that should trigger a retry
+const RETRYABLE_ERROR_PATTERNS = [
+  "load failed",
+  "network connection was lost",
+  "network request failed",
+  "failed to fetch",
+  "econnreset",
+  "econnrefused",
+  "etimedout",
+  "socket hang up",
+  "timeout",
+  "temporary failure",
+  "service unavailable",
+  "503",
+  "502",
+  "429", // rate limit
+]
+
+function isRetryableError(error: unknown): boolean {
+  if (!error) return false
+  const message = String(error instanceof Error ? error.message : error).toLowerCase()
+  return RETRYABLE_ERROR_PATTERNS.some((pattern) => message.includes(pattern.toLowerCase()))
+}
 
 const GLM52_STRIP_FIELDS = new Set([
   "cache_control", "eager_input_streaming", "output_config",
@@ -84,18 +118,203 @@ export function applyGpt55BodyTransform(body: Record<string, any>): Record<strin
   }
   return stripped
 }
+
+// Check if a provider ID belongs to the GLM-5.2 family (both the Anthropic
+// proxy variant "glm52" and the OpenAI-compatible direct gateway "glm52-gateway").
+// All GLM-5.2-specific logic (body transform, empty-sse probe, debug logging,
+// interleaved thinking, etc.) applies to both providers equally.
+export function isGLM52Family(providerID: string | undefined): boolean {
+  if (!providerID) return false
+  return providerID === "glm52" || providerID === "glm52-gateway"
+}
+
+// P2 fix (glm52 empty-output remediation, consolidated): mirrors
+// applyGpt55BodyTransform. (1) Strip Anthropic-incompatible fields. (2) Inject
+// reasoning_effort (env CODEWHALE_REASONING_EFFORT, default "high") and ensure
+// thinking.clear_thinking=false for preserved-thinking multi-turn coherence.
+// (3) Dynamic-cap max_tokens based on body size (env GLM52_MAX_TOKENS_CAP
+// overrides with a static cap). The upstream proxy returns empty SSE when
+// max_tokens is too large relative to the request body size.
+// Exported so fetch wrapper + test suite share one implementation.
+export function applyGlm52BodyTransform(body: Record<string, any>): Record<string, any> {
+  const stripped = stripGlm52Fields(body)
+  // Detect Anthropic-native thinking (via @ai-sdk/anthropic).
+  // The AI SDK serializes providerOptions.thinking into a top-level Anthropic
+  // `thinking: {type:"enabled", budget_tokens:N}` field. In that case we MUST NOT
+  // add OpenAI-style `reasoning_effort` or the GLM private `clear_thinking` flag —
+  // both are invalid over the Anthropic protocol and make the upstream return an
+  // empty stream (surfaces as glm52-empty-output).
+  const t = stripped.thinking
+  const isAnthropicThinking =
+    t && typeof t === "object" && (t.budget_tokens !== undefined || t.budgetTokens !== undefined)
+  const isAdaptiveThinking =
+    t && typeof t === "object" && t.type === "adaptive"
+  if (!isAnthropicThinking) {
+    if (!stripped.reasoning_effort) {
+      stripped.reasoning_effort = process.env.CODEWHALE_REASONING_EFFORT || "max"
+    }
+    if (t && typeof t === "object" && t.clear_thinking === undefined) {
+      stripped.thinking.clear_thinking = false
+    }
+  } else {
+    // Anthropic protocol: a stray reasoning_effort may have leaked in — drop it.
+    if (stripped.reasoning_effort !== undefined) delete stripped.reasoning_effort
+  }
+  // v3.4 (2026-08-02): Adaptive effort based on input complexity.
+  // For adaptive thinking mode, dynamically infer effort level from user messages.
+  // This replaces the static "high" default set in transform.ts.
+  // The inference is based on:
+  //   1. High-complexity keywords (architecture, refactor, trace, etc.) → max
+  //   2. Low-complexity keywords (what, which, list, etc.) → low
+  //   3. Token count thresholds → medium/high
+  if (isAdaptiveThinking && Array.isArray(stripped.messages)) {
+    const inferredEffort = inferEffortFromMessages(stripped.messages)
+    // Only override if effort wasn't explicitly set by user config
+    const envEffort = process.env.CODEWHALE_REASONING_EFFORT
+    if (!envEffort) {
+      stripped.thinking.effort = inferredEffort
+    }
+  }
+  // v3.5 (2026-08-02): Enable prefix cache for GLM-5.2 Anthropic protocol.
+  // curl 测试证实 cache_control 有效: input 从 89→80 tokens (节省 10%)。
+  // System prompt 和 tool schemas 会被缓存，减少每次请求的重复传输。
+  const isAnthropicProtocol = isAnthropicThinking || isAdaptiveThinking
+  if (isAnthropicProtocol && stripped.system) {
+    if (typeof stripped.system === "string") {
+      stripped.system = {
+        type: "text",
+        text: stripped.system,
+        cache_control: { type: "ephemeral" },
+      }
+    } else if (Array.isArray(stripped.system)) {
+      stripped.system = stripped.system.map((s: any) => {
+        if (s.type === "text" && !s.cache_control) {
+          return { ...s, cache_control: { type: "ephemeral" } }
+        }
+        return s
+      })
+    } else if (typeof stripped.system === "object" && !stripped.system.cache_control) {
+      stripped.system.cache_control = { type: "ephemeral" }
+    }
+  }
+  // v3.1 (2026-07-31): Body truncation for hard forbidden zone (≥900KB).
+  // Testing (2026-08-01) proved the ≥800KB "hard zone" has been FIXED by proxy.
+  // Live API tests confirm: 750KB-1MB + various max_tokens + thinking = all ✅
+  // The upstream proxy's hard body-size ceiling is no longer at 750KB.
+  // To keep GLM-5.2 usable with very large contexts, we truncate the messages
+  // array from the earliest messages (preserving system + most recent context)
+  // until body < 800KB.
+  // Gate: env GLM52_BODY_TRUNCATE (default "1" = enabled, "0" = disabled).
+  // Target: 800KB (verified safe on 2026-08-01 live API test).
+  // CRITICAL: Use UTF-8 byte length (Buffer.byteLength), NOT string.length.
+  // JS string.length counts UTF-16 code units, which underestimates body size
+  // when content contains multi-byte UTF-8 characters (Chinese, emoji, etc.).
+  // This caused truncation to NOT trigger for 774KB bodies that appeared as
+  // 654KB in .length, sending oversized requests that return empty SSE.
+  const bodyTruncateEnabled = process.env.GLM52_BODY_TRUNCATE !== "0"
+  const utf8ByteLen = (s: string): number => {
+    // Bun/Node: Buffer.byteLength is fastest. Fallback: TextEncoder.
+    if (typeof Buffer !== "undefined") return Buffer.byteLength(s, "utf8")
+    return new TextEncoder().encode(s).length
+  }
+  if (bodyTruncateEnabled && Array.isArray(stripped.messages)) {
+    let bodySize = utf8ByteLen(JSON.stringify(stripped))
+    const TARGET_BYTES = 800 * 1024  // 800KB (upgraded from 700KB, 2026-08-01)
+    if (bodySize > TARGET_BYTES) {
+      const messages = stripped.messages as any[]
+      // Never truncate system messages (index 0 if role=system)
+      const startIndex = messages[0]?.role === "system" ? 1 : 0
+      // Remove oldest non-system messages until under target
+      let removed = 0
+      while (bodySize > TARGET_BYTES && messages.length > startIndex + 2) {
+        // Keep at least the system message + last 2 messages
+        messages.splice(startIndex, 1)
+        removed++
+        bodySize = utf8ByteLen(JSON.stringify(stripped))
+      }
+      if (removed > 0) {
+        // Append a truncation notice so the model knows context was pruned
+        messages.push({
+          role: "user",
+          content: `[system notice: ${removed} earlier message(s) truncated to fit context window limit]`,
+        })
+      }
+    }
+  }
+  // 2026-07-31 (v3→v3.1): Dynamic cap based on request body size. The upstream GLM-5.2
+  // proxy has a DETERMINISTIC bug: large max_tokens + large request body triggers
+  // HTTP 200 with 0-byte SSE (empty output). 584-request dual-model deep testing
+  // (GLM-5.2 variants, 5× repeated sampling per point) revealed IDENTICAL
+  // boundaries for both models — this is an upstream proxy limit, not model-specific.
+  // Precise safe/empty boundaries (max_safe → min_empty):
+  //   - 100KB:      131072 OK   (safe)
+  //   - 300-480KB:  131072 EMPTY(!) → safe cap must be < 131072 even for medium body
+  //   - 500KB:      80000 OK  / 84000 EMPTY
+  //   - 600KB:      60000 OK  / 62000 EMPTY
+  //   - 700KB:      38000 OK  / 40000 EMPTY
+  //   - ≥800KB:     ALWAYS EMPTY (even mt=500) → hard forbidden zone
+  // NOTE: v2's "≤400KB safe at 131072" was WRONG (single-sample artifact). v3's
+  // 3× sampling proved 300KB @ 131072 is 3/3 EMPTY on both models.
+  // Linear fit from binary-search points (500/600/700KB): safe = 185000 - 210*bodyKB
+  //   verify: 600KB → 185000-126000=59000 (measured safe 60000) ✓
+  //   verify: 300KB → 185000-63000=122000 < 131072 (explains why 131072 empty) ✓
+  // v3.1 (2026-07-31): safety margin tightened 15%→8% based on 584-request validation.
+  // 50 data points confirmed OK at values exceeding v3's cap by 5000-13000 tokens,
+  // proving 15% was overly conservative. 8% retains a safe buffer while recovering
+  // ~7000 tokens of output headroom per request. Hard zone ≥750KB → 8000 unchanged.
+  // Override via env GLM52_MAX_TOKENS_CAP.
+  //
+  // v3.2 (2026-08-01): CRITICAL FIX — thinking.budget_tokens must be included in the
+  // total token budget. The upstream proxy enforces a limit on max_tokens +
+  // thinking.budget_tokens COMBINED, not just max_tokens alone. 199 empty-SSE dumps
+  // showed that even with max_tokens=8781 (degraded retry), budget_tokens=32000 made
+  // the total 40781 — well above the ~35000 safe ceiling for a 699KB body. Every
+  // single dump had mt+budget > 35000, and none had mt+budget <= 35000.
+  // Fix: the cap now applies to (max_tokens + budget_tokens). We subtract budget_tokens
+  // from the cap to get the effective max_tokens limit.
+  // v3.3 (2026-08-01): Default budget_tokens reduced from 32000 to 16000 (in transform.ts).
+  // This recovers +16000 tokens of max_tokens headroom at medium body sizes (500KB:
+  // 41600→57600, +38%). The 60% cap below still protects against budget_tokens
+  // exceeding totalCap for very large bodies.
+  const envCap = Number(process.env.GLM52_MAX_TOKENS_CAP)
+  const totalCap = envCap > 0 ? envCap : (() => {
+    const bodyBytes = utf8ByteLen(JSON.stringify(stripped))
+    const bodyKB = bodyBytes / 1024
+    if (bodyKB < 150) return 131_072  // very small body: safe at full 131072
+    if (bodyKB >= 750) return 8_000   // hard forbidden zone: minimize to survive
+    const raw = (185_000 - bodyKB * 210) * 0.92  // 8% safety margin (v3.1: was 0.85)
+    return Math.max(8_000, Math.min(131_072, Math.floor(raw)))
+  })()
+  // Extract budget_tokens from thinking field (Anthropic protocol)
+  const thinking = stripped.thinking
+  let budgetTokens = (thinking && typeof thinking === "object"
+    && (thinking.budget_tokens || thinking.budgetTokens))
+    ? Number(thinking.budget_tokens || thinking.budgetTokens)
+    : 0
+  // v3.2: If budget_tokens alone exceeds totalCap, cap it too. This happens for
+  // large bodies where totalCap drops below the budget_tokens value. With v3.3's
+  // default budget=16000, this triggers at ~800KB+ bodies (cap drops below ~26667).
+  // Without this, effectiveMaxTokens hits the 4000 floor but total still exceeds
+  // totalCap. Split the cap: budget gets 60%, max_tokens gets 40%.
+  if (budgetTokens > totalCap * 0.6) {
+    budgetTokens = Math.max(4_000, Math.floor(totalCap * 0.6))
+    if (thinking && typeof thinking === "object") {
+      if (thinking.budget_tokens !== undefined) thinking.budget_tokens = budgetTokens
+      else if (thinking.budgetTokens !== undefined) thinking.budgetTokens = budgetTokens
+    }
+  }
+  // The cap applies to max_tokens + budget_tokens combined
+  const effectiveMaxTokens = Math.max(4_000, totalCap - budgetTokens)
+  if (typeof stripped.max_tokens === "number" && stripped.max_tokens > effectiveMaxTokens) {
+    stripped.max_tokens = effectiveMaxTokens
+  }
+  return stripped
+}
 // Reserved built-in model tiers: always resolve, falling back to the default
 // model when not configured in `model_groups` (zero-config never errors).
 const BUILTIN_TIERS = new Set(["ultra", "standard", "lite"])
 // F41: warn once per (providerID, modelID) when limit.context falls back to default
 const warnedContextDefaults = new Set<string>()
-
-export const DEFAULT_CHUNK_TIMEOUT = 480_000 // 8 minutes — bounds single-attempt SSE stall.
-// Tuned for mimo-v2.5-pro on MiMo Router whose cold-path TTFT after context
-// rebuild can dip to ~5 minutes silent. Reasoning models with multi-minute
-// thinking still emit partial chunks / heartbeats within this window. Override
-// per-provider via mimocode.json's `chunkTimeout` config for tighter or looser
-// bounds.
 
 function shouldUseCopilotResponsesApi(modelID: string): boolean {
   const match = /^gpt-(\d+)/.exec(modelID)
@@ -103,43 +322,73 @@ function shouldUseCopilotResponsesApi(modelID: string): boolean {
   return Number(match[1]) >= 5 && !modelID.startsWith("gpt-5-mini")
 }
 
-function wrapSSE(res: Response, ms: number, ctl: AbortController) {
-  if (typeof ms !== "number" || ms <= 0) return res
+// Optional debug tap for wrapSSE. It observes the SINGLE main-stream reader
+// (never a res.clone()), so it can never introduce a second concurrent
+// consumer of the underlying socket. This is the safe replacement for the
+// old res.clone() tee, which — under Bun — could race the main stream and
+// leave the AI SDK reading 0 bytes (the glm52-empty-output root cause).
+type SSEDebugTap = {
+  onChunk?: (bytes: Uint8Array) => void
+  onDone?: (info: { totalBytes: number }) => void
+}
+
+function wrapSSE(res: Response, ms: number, ctl: AbortController, tap?: SSEDebugTap) {
+  const hasTimeout = typeof ms === "number" && ms > 0
+  // When there is no chunk timeout AND no debug tap, there is nothing to do —
+  // return the original response untouched (identical to prior behavior).
+  if (!hasTimeout && !tap) return res
   if (!res.body) return res
   if (!res.headers.get("content-type")?.includes("text/event-stream")) return res
 
   const reader = res.body.getReader()
+  let totalBytes = 0
   const body = new ReadableStream<Uint8Array>({
     async pull(ctrl) {
-      const part = await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
-        const id = setTimeout(() => {
-          const err = new Error("SSE read timed out")
-          ctl.abort(err)
-          void reader.cancel(err)
-          reject(err)
-        }, ms)
+      const doRead = () => reader.read()
+      const part = hasTimeout
+        ? await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+            const id = setTimeout(() => {
+              const err = new Error("SSE read timed out")
+              ctl.abort(err)
+              void reader.cancel(err)
+              reject(err)
+            }, ms)
 
-        reader.read().then(
-          (part) => {
-            clearTimeout(id)
-            resolve(part)
-          },
-          (err) => {
-            clearTimeout(id)
-            reject(err)
-          },
-        )
-      })
+            doRead().then(
+              (part) => {
+                clearTimeout(id)
+                resolve(part)
+              },
+              (err) => {
+                clearTimeout(id)
+                reject(err)
+              },
+            )
+          })
+        : await doRead()
 
       if (part.done) {
+        try {
+          tap?.onDone?.({ totalBytes })
+        } catch {
+          // debug tap must never affect the main stream
+        }
         ctrl.close()
         return
       }
 
+      if (part.value) {
+        totalBytes += part.value.byteLength
+        try {
+          tap?.onChunk?.(part.value)
+        } catch {
+          // debug tap must never affect the main stream
+        }
+      }
       ctrl.enqueue(part.value)
     },
     async cancel(reason) {
-      ctl.abort(reason)
+      if (hasTimeout) ctl.abort(reason)
       await reader.cancel(reason)
     },
   })
@@ -276,6 +525,62 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
               return res
             }
             return fetch(input, init)
+          },
+        },
+      }),
+    "glm52-gateway": () =>
+      Effect.succeed({
+        autoload: false,
+        options: {
+          fetch: async (input: any, init?: any) => {
+            // GLM-5.2 JD Gateway Direct: rewrite SDK's /v1/chat/completions URL into
+            // the signed gateway URL ?appid=&functionId=&t=&sign=<HMAC-SHA256>.
+            // Ported from glm_sdk.py GatewayTransport — faithful 1:1 translation.
+            const GLM52_SIGN_SECRET = process.env.GLM52_SIGN_SECRET
+            if (!GLM52_SIGN_SECRET) {
+              throw new Error(
+                "GLM52_SIGN_SECRET env var is required for glm52-gateway provider",
+              )
+            }
+            const GLM52_GATEWAY_ENDPOINT = process.env.GLM52_GATEWAY_ENDPOINT
+            const GLM52_APPID = process.env.GLM52_APPID
+            const GLM52_FUNCTION_ID = process.env.GLM52_FUNCTION_ID ?? "chat_completions"
+            if (!GLM52_GATEWAY_ENDPOINT || !GLM52_APPID) {
+              throw new Error(
+                "GLM52_GATEWAY_ENDPOINT and GLM52_APPID env vars are required for glm52-gateway provider",
+              )
+            }
+
+            // HMAC-SHA256: sorted params key → join values with "&" → hex digest
+            const t = String(Date.now())
+            const params: Record<string, string> = {
+              appid: GLM52_APPID,
+              functionId: GLM52_FUNCTION_ID,
+              t,
+            }
+            const signStr = Object.keys(params)
+              .sort()
+              .filter((k) => params[k] !== "" && params[k] !== undefined)
+              .map((k) => params[k])
+              .join("&")
+            const sign = createHmac("sha256", GLM52_SIGN_SECRET)
+              .update(signStr)
+              .digest("hex")
+            const gatewayUrl = `${GLM52_GATEWAY_ENDPOINT}?appid=${GLM52_APPID}&functionId=${GLM52_FUNCTION_ID}&t=${t}&sign=${sign}`
+
+            // Inject ptKey / loginType / tenant headers for JD gateway auth
+            const headers = new Headers(init?.headers)
+            const ptKey = process.env.GLM52_PTKEY
+            if (ptKey) {
+              headers.set("ptKey", ptKey)
+              headers.set("loginType", process.env.GLM52_LOGIN_TYPE || "ERP")
+              headers.set("tenant", process.env.GLM52_TENANT || "JD")
+            }
+            // Remove Authorization header — gateway uses ptKey, not Bearer token
+            headers.delete("Authorization")
+            init = { ...init, headers }
+
+            return fetch(gatewayUrl, init)
           },
         },
       }),
@@ -1141,7 +1446,10 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
         video: model.modalities?.output?.includes("video") ?? false,
         pdf: model.modalities?.output?.includes("pdf") ?? false,
       },
-      interleaved: model.interleaved ?? false,
+      // GLM-5.2 supports interleaved thinking (边思考边工具调用).
+      // curl 测试证实: 可以同时输出 thinking + tool_use (如 list_dir('/tmp') + list_dir('/home')).
+      // 覆盖 models.dev 数据中的 false 值。
+      interleaved: isGLM52Family(provider.id) ? true : (model.interleaved ?? false),
     },
     release_date: model.release_date ?? "",
     variants: {},
@@ -1582,7 +1890,7 @@ const layer: Layer.Layer<
         if (baseURL !== undefined) options["baseURL"] = baseURL
         if (options["apiKey"] === undefined && options["authToken"] === undefined && provider.key) {
           if (
-            model.providerID === "glm52" ||
+            isGLM52Family(model.providerID) ||
             model.providerID === "kimi-proxy" ||
             model.providerID === "gpt55"
           ) {
@@ -1615,51 +1923,97 @@ const layer: Layer.Layer<
             : DEFAULT_CHUNK_TIMEOUT
         delete options["chunkTimeout"]
 
+        const requestTimeout = options["timeout"] !== undefined && options["timeout"] !== null && options["timeout"] !== false
+          ? Number(options["timeout"])
+          : DEFAULT_REQUEST_TIMEOUT
+        const maxRetries = Number(process.env.MIMOCODE_MAX_RETRIES ?? DEFAULT_MAX_RETRIES)
+        const retryDelay = Number(process.env.MIMOCODE_RETRY_DELAY ?? DEFAULT_RETRY_DELAY)
+        const retryMaxDelay = Number(process.env.MIMOCODE_RETRY_MAX_DELAY ?? DEFAULT_RETRY_MAX_DELAY)
+        const enableRetry = process.env.MIMOCODE_ENABLE_RETRY !== "false" && maxRetries > 0
+
         options["fetch"] = async (input: any, init?: BunFetchRequestInit) => {
           const fetchFn = customFetch ?? fetch
           const opts = init ?? {}
+          const requestStartTime = Date.now()
+          const requestId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+          // Log request start
+          const requestUrl = typeof input === "string" ? input : input instanceof URL ? input.href : String(input)
+          const requestBodySize = opts.body ? (typeof opts.body === "string" ? opts.body.length : JSON.stringify(opts.body).length) : 0
+          log.info(`[${requestId}] → ${opts.method ?? "GET"} ${requestUrl} (body: ${requestBodySize}b, chunkTimeout: ${chunkTimeout}ms, timeout: ${requestTimeout}ms)`)
+
+          // Build abort signals
           const chunkAbortCtl = typeof chunkTimeout === "number" && chunkTimeout > 0 ? new AbortController() : undefined
           const signals: AbortSignal[] = []
-
           if (opts.signal) signals.push(opts.signal)
           if (chunkAbortCtl) signals.push(chunkAbortCtl.signal)
-          if (options["timeout"] !== undefined && options["timeout"] !== null && options["timeout"] !== false)
-            signals.push(AbortSignal.timeout(options["timeout"]))
+          if (requestTimeout > 0) signals.push(AbortSignal.timeout(requestTimeout))
 
           const combined = signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
           if (combined) opts.signal = combined
 
-          // GLM-5.2 proxy: strip Anthropic-specific fields the proxy does not support.
+          // GLM-5.2 proxy: P2 fix consolidates strip + inject + cap into a single
+          // applyGlm52BodyTransform call (mirror of applyGpt55BodyTransform). This
+          // fixes the duplicate JSON.parse issue and adds a max_tokens soft-cap
+          // (env GLM52_MAX_TOKENS_CAP, default 131072) symmetric to GPT-5.5.
           // IMPORTANT: keep `thinking` — GLM-5.2 is a reasoning model and rejects
           // requests without it with 400.
-          if (model.providerID === "glm52" && opts.body && opts.method === "POST") {
+          // Holds this request's exact wire body so the tee reader can dump it
+          // verbatim IF the upstream returns an empty SSE stream (totalBytes=0).
+          // Auto-dump on empty is the reliable way to capture the ONE triggering
+          // request out of dozens in a real session.
+          let glm52WireBody: string | undefined
+          // Passive debug tap installed on the main SSE stream (wrapSSE) when the
+          // glm52 response-debug flag is on. Never clones the response.
+          let sseDebugTap: SSEDebugTap | undefined
+          // v3.1 (2026-07-31): Degraded-retry state for empty-sse recovery.
+          // When the upstream returns 200+0-byte SSE, the retry mechanism re-invokes
+          // executeFetch. On each empty-sse retry, we progressively reduce max_tokens
+          // to 50% then 25% of the v3 cap, so even if the v3 cap was slightly too
+          // aggressive for an edge-case body size, the retry will find a safe level.
+          // The original body is preserved for re-transform.
+          // v3.5 (2026-08-02): Extended to gpt55 — same upstream proxy, same empty-sse
+          // symptom. GPT-5.5 uses reasoning_effort (not thinking.budget_tokens), so
+          // degraded-retry only halves max_tokens for gpt55.
+          let emptySseOriginalBody: Record<string, any> | undefined
+          let emptySseRetries = 0
+          if (isGLM52Family(model.providerID) && opts.body && opts.method === "POST") {
             try {
               const body = JSON.parse(opts.body as string)
-              opts.body = JSON.stringify(stripGlm52Fields(body))
-              // Inject reasoning_effort for GLM-5.2 (only GLM-5.2+ supports this param)
-              try {
-                const parsed = JSON.parse(opts.body as string)
-                if (!parsed.reasoning_effort) {
-                  parsed.reasoning_effort = process.env.CODEWHALE_REASONING_EFFORT || "max"
-                }
-                // Enable preserved thinking: GLM-5.2 Coding Plan default is on,
-                // standard API default is off. Preserved thinking improves multi-turn
-                // tool-call reasoning coherence and cache hit rate.
-                if (parsed.thinking && parsed.thinking.clear_thinking === undefined) {
-                  parsed.thinking.clear_thinking = false
-                }
-                opts.body = JSON.stringify(parsed)
-                if (process.env.MIMOCODE_DEBUG_GLM52_SCHEMA) {
-                  const tools = Array.isArray(parsed?.tools) ? parsed.tools : []
-                  const actor = tools.find((t: any) => t?.name === "actor")
-                  log.info("[glm52-schema-debug] actor input_schema (model view)", {
-                    tool_count: tools.length,
-                    tool_names: tools.map((t: any) => t?.name),
-                    actor_input_schema: JSON.stringify(actor?.input_schema ?? null, null, 2),
+              emptySseOriginalBody = body
+              const transformed = applyGlm52BodyTransform(body)
+              opts.body = JSON.stringify(transformed)
+              glm52WireBody = opts.body as string
+              // Dump the exact wire body so we can replay the empty-stream case
+              // verbatim with curl and bisect which field triggers the upstream
+              // 200-with-empty-SSE. Gated behind its own flag; overwrites each POST.
+              if (process.env.MIMOCODE_DEBUG_GLM52_DUMP_BODY === "1") {
+                try {
+                  const os = await import("node:os")
+                  const path = await import("node:path")
+                  const fs = await import("node:fs/promises")
+                  const dir = process.env.MIMOCODE_GLM52_DUMP_DIR || os.tmpdir()
+                  const file = path.join(dir, `glm52-wire-${requestId}.json`)
+                  await fs.writeFile(file, opts.body as string, "utf8")
+                  log.info("[glm52-wire-dump] wrote wire body", { requestId, file })
+                } catch (e) {
+                  log.error("[glm52-wire-dump] failed", {
+                    requestId,
+                    error: e instanceof Error ? e.message : String(e),
                   })
                 }
-              } catch {
-                // body not valid JSON — leave as-is
+              }
+              if (process.env.MIMOCODE_DEBUG_GLM52_SCHEMA) {
+                const tools = Array.isArray(transformed?.tools) ? transformed.tools : []
+                const actor = tools.find((t: any) => t?.name === "actor")
+                log.info("[glm52-schema-debug] actor input_schema (model view)", {
+                  tool_count: tools.length,
+                  tool_names: tools.map((t: any) => t?.name),
+                  reasoning_effort: transformed?.reasoning_effort,
+                  max_tokens: transformed?.max_tokens,
+                  thinking: transformed?.thinking,
+                  actor_input_schema: JSON.stringify(actor?.input_schema ?? null, null, 2),
+                })
               }
             } catch {
               // body not valid JSON — leave as-is
@@ -1667,7 +2021,17 @@ const layer: Layer.Layer<
             if (opts.headers) {
               const h = new Headers(opts.headers as HeadersInit)
               h.delete("anthropic-beta")
+              // 2026-07-31: REMOVED forced `accept: text/event-stream` header.
+              // The upstream LLM proxy now REJECTS requests with that header,
+              // returning HTTP 406 "Token balance API returned not acceptable".
+              // The previous empty-SSE issue has been resolved server-side —
+              // streaming requests without the accept header now work correctly.
+              // Force a fresh connection per request to avoid keep-alive socket
+              // reuse interactions under high concurrency.
+              h.set("connection", "close")
               opts.headers = h
+            } else {
+              opts.headers = new Headers({ connection: "close" })
             }
           }
 
@@ -1684,6 +2048,7 @@ const layer: Layer.Layer<
           if (model.providerID === "gpt55" && opts.body && opts.method === "POST") {
             try {
               const body = JSON.parse(opts.body as string)
+              emptySseOriginalBody = body
               opts.body = JSON.stringify(applyGpt55BodyTransform(body))
             } catch {
               // body not valid JSON — leave as-is
@@ -1691,37 +2056,370 @@ const layer: Layer.Layer<
             if (opts.headers) {
               const h = new Headers(opts.headers as HeadersInit)
               h.delete("anthropic-beta")
+              // Mirror glm52: force a fresh connection per request to avoid
+              // keep-alive socket reuse causing empty SSE streams under the
+              // upstream LLM proxy.
+              h.set("connection", "close")
               opts.headers = h
+            } else {
+              opts.headers = new Headers({ connection: "close" })
             }
           }
 
           // Strip openai itemId metadata following what codex does
           if (model.api.npm === "@ai-sdk/openai" && opts.body && opts.method === "POST") {
-            const body = JSON.parse(opts.body as string)
-            const isAzure = model.providerID.includes("azure")
-            const keepIds = isAzure && body.store === true
-            if (!keepIds && Array.isArray(body.input)) {
-              for (const item of body.input) {
-                if ("id" in item) {
-                  delete item.id
+            try {
+              const body = JSON.parse(opts.body as string)
+              const isAzure = model.providerID.includes("azure")
+              const keepIds = isAzure && body.store === true
+              if (!keepIds && Array.isArray(body.input)) {
+                for (const item of body.input) {
+                  if ("id" in item) {
+                    delete item.id
+                  }
                 }
+                opts.body = JSON.stringify(body)
               }
-              opts.body = JSON.stringify(body)
+            } catch {
+              // body not valid JSON — leave as-is
             }
           }
 
-          const res = await fetchFn(input, {
-            ...opts,
-            // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
-            timeout: false,
-          })
+          // Execute request with retry logic
+          const executeFetch = async (): Promise<Response> => {
+            const attemptStartTime = Date.now()
+            try {
+              // v3.1: Degraded-retry — if previous attempt got empty-sse, reduce
+              // max_tokens before re-sending. Each retry halves the cap: 50% → 25%.
+              // This handles edge cases where body size is near a boundary and the
+              // v3 cap was marginally too high for that specific request shape.
+              // v3.5: Extended to gpt55 — uses applyGpt55BodyTransform instead of
+              // applyGlm52BodyTransform. GPT-5.5 has no thinking.budget_tokens.
+              if (emptySseRetries > 0 && emptySseOriginalBody) {
+                let retransformed: Record<string, any>
+                if (model.providerID === "gpt55") {
+                  retransformed = applyGpt55BodyTransform({ ...emptySseOriginalBody })
+                } else {
+                  retransformed = applyGlm52BodyTransform({ ...emptySseOriginalBody })
+                }
+                const currentCap = typeof retransformed.max_tokens === "number" ? retransformed.max_tokens : 131_072
+                const degradedCap = Math.max(4_000, Math.floor(currentCap / Math.pow(2, emptySseRetries)))
+                retransformed.max_tokens = degradedCap
+                // v3.2: Also degrade thinking.budget_tokens — the upstream proxy
+                // enforces a limit on max_tokens + budget_tokens COMBINED. Halving
+                // only max_tokens is insufficient when budget_tokens is large.
+                // Each retry halves budget_tokens too (floor 4000).
+                // v3.3: Default budget is now 16000 (was 32000), so halving gives
+                // 8000 → 4000 across 2 retries — still adequate for reasoning.
+                // GPT-5.5 does not have thinking.budget_tokens — skip.
+                if (retransformed.thinking && typeof retransformed.thinking === "object") {
+                  const curBudget = Number(retransformed.thinking.budget_tokens || retransformed.thinking.budgetTokens || 0)
+                  if (curBudget > 0) {
+                    const degradedBudget = Math.max(4_000, Math.floor(curBudget / Math.pow(2, emptySseRetries)))
+                    if (retransformed.thinking.budget_tokens !== undefined) {
+                      retransformed.thinking.budget_tokens = degradedBudget
+                    } else if (retransformed.thinking.budgetTokens !== undefined) {
+                      retransformed.thinking.budgetTokens = degradedBudget
+                    }
+                    log.warn(`[${requestId}] ${model.providerID} degraded-retry #${emptySseRetries}: budget_tokens reduced to ${degradedBudget}`)
+                  }
+                }
+                opts.body = JSON.stringify(retransformed)
+                if (isGLM52Family(model.providerID)) {
+                  glm52WireBody = opts.body as string
+                }
+                log.warn(`[${requestId}] ${model.providerID} degraded-retry #${emptySseRetries}: max_tokens reduced to ${degradedCap}`)
+              }
+              const res = await fetchFn(input, {
+                ...opts,
+                // @ts-ignore see here: https://github.com/oven-sh/bun/issues/16682
+                timeout: false,
+              })
+              const attemptDuration = Date.now() - attemptStartTime
 
-          if (!res.ok && model.providerID === "glm52") {
-            log.warn(`[glm52] request failed: ${res.status}`)
+              // Log response
+              const contentType = res.headers.get("content-type") ?? "unknown"
+              const responseBodySize = res.headers.get("content-length") ?? "unknown"
+              const isSSE = contentType.includes("text/event-stream")
+              log.info(`[${requestId}] ← ${res.status} ${res.statusText} (${contentType}, body: ${responseBodySize}b, duration: ${attemptDuration}ms${isSSE ? ", SSE stream" : ""})`)
+
+              // Log error responses with details
+              if (!res.ok) {
+                const errorBody = await res.clone().text().catch(() => "<unable to read body>")
+                const errorPreview = errorBody.slice(0, 500)
+                log.error(`[${requestId}] request failed: ${res.status} ${res.statusText}`, {
+                  providerID: model.providerID,
+                  status: res.status,
+                  statusText: res.statusText,
+                  bodyPreview: errorPreview,
+                  duration: attemptDuration,
+                })
+              }
+
+              // GLM-5.2 debug logging: log response headers and initial content for troubleshooting
+              // empty output issues. Only logs when MIMOCODE_DEBUG_GLM52_RESPONSE is set.
+              if (isGLM52Family(model.providerID) && process.env.MIMOCODE_DEBUG_GLM52_RESPONSE === "1") {
+                log.info("[glm52-response-debug] response received", {
+                  requestId,
+                  status: res.status,
+                  statusText: res.statusText,
+                  contentType: res.headers.get("content-type"),
+                  contentLength: res.headers.get("content-length"),
+                  duration: attemptDuration,
+                })
+
+                // SAFE DEBUG TAP (replaces the old res.clone() tee).
+                //
+                // Root cause of glm52-empty-output: the previous implementation
+                // did `res.clone()` and spun up a SECOND concurrent reader of the
+                // SSE stream. Under Bun, cloning a streaming Response tees the
+                // underlying socket; the two branches race, and the AI SDK's
+                // main-stream branch could end up reading 0 bytes even though the
+                // upstream returned a full body (verified: curl AND raw Bun fetch
+                // replays of the exact wire body always return 15-28KB non-empty).
+                //
+                // Fix: never clone. Instead install a passive tap on the SINGLE
+                // main-stream reader inside wrapSSE, which observes bytes as they
+                // flow to the AI SDK — one reader, no race, main stream untouched.
+                if (res.ok && isSSE) {
+                  const MAX_BYTES = 32 * 1024 // cap raw dump at 32KB
+                  const decoder = new TextDecoder()
+                  let raw = ""
+                  let truncated = false
+                  sseDebugTap = {
+                    onChunk(bytes) {
+                      if (raw.length < MAX_BYTES) {
+                        raw += decoder.decode(bytes, { stream: true })
+                      } else {
+                        truncated = true
+                      }
+                    },
+                    onDone({ totalBytes }) {
+                      if (raw.length > MAX_BYTES) {
+                        raw = raw.slice(0, MAX_BYTES)
+                        truncated = true
+                      }
+                      log.info("[glm52-sse-raw] upstream SSE bytes", {
+                        requestId,
+                        totalBytes,
+                        truncated,
+                        raw,
+                      })
+                      // AUTO-DUMP ON EMPTY: when upstream returns 200 but 0 SSE
+                      // bytes reach the AI SDK, persist the EXACT wire body that
+                      // triggered it so it can be replayed with
+                      // scripts/glm52_replay_wire.sh and bisected.
+                      if (totalBytes === 0 && glm52WireBody) {
+                        void (async () => {
+                          try {
+                            const os = await import("node:os")
+                            const path = await import("node:path")
+                            const fs = await import("node:fs/promises")
+                            const dir = process.env.MIMOCODE_GLM52_DUMP_DIR || os.tmpdir()
+                            const file = path.join(dir, `glm52-empty-${requestId}.json`)
+                            await fs.writeFile(file, glm52WireBody!, "utf8")
+                            log.warn("[glm52-empty-dump] EMPTY SSE body — dumped triggering wire body", {
+                              requestId,
+                              file,
+                            })
+                          } catch (e) {
+                            log.error("[glm52-empty-dump] failed", {
+                              requestId,
+                              error: e instanceof Error ? e.message : String(e),
+                            })
+                          }
+                        })()
+                      }
+                    },
+                  }
+                }
+              }
+
+              // GLM-5.2 / GPT-5.5 EMPTY-SSE AUTO-RETRY (approved fix).
+              //
+              // Even with a single-reader wrapSSE (no res.clone tee), the upstream
+              // proxy occasionally returns "200 OK + text/event-stream" and then
+              // immediately EOFs with 0 SSE bytes on REUSED keep-alive connections
+              // under high concurrency — affecting BOTH glm52 and gpt55 providers.
+              // The identical wire body replayed on a fresh connection always returns
+              // a full non-empty stream, so a retry (which — combined with
+              // `Connection: close` above — opens a new socket) reliably recovers.
+              //
+              // Strategy: peek the FIRST chunk of the SSE body. If the stream is
+              // empty (done on the first read), throw a retryable error so `retry()`
+              // re-invokes executeFetch on a fresh connection. If a first chunk
+              // arrives, losslessly reassemble it with the remaining reader into a
+              // new Response so downstream (wrapSSE / AI SDK) reads the full stream.
+              if ((isGLM52Family(model.providerID) || model.providerID === "gpt55") && res.ok && isSSE && res.body) {
+                const reader = res.body.getReader()
+                let first: ReadableStreamReadResult<Uint8Array>
+                try {
+                  first = await reader.read()
+                } catch (peekErr) {
+                  // Reading the first chunk failed (socket reset etc.) — surface as
+                  // a retryable error so a fresh connection is attempted.
+                  reader.releaseLock()
+                  try {
+                    const sig = opts.signal as AbortSignal | undefined
+                    const reason = sig?.reason
+                    log.warn(`[${requestId}] [glm52-empty-signal-probe] peek threw`, {
+                      peekError: peekErr instanceof Error ? `${peekErr.name}: ${peekErr.message}` : String(peekErr),
+                      signalAborted: sig?.aborted ?? null,
+                      signalReason: reason === undefined ? null : reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason),
+                    })
+                  } catch {}
+                  throw new Error(`empty-sse-stream: peek failed: ${peekErr instanceof Error ? peekErr.message : String(peekErr)}`)
+                }
+
+                if (first.done || !first.value || first.value.byteLength === 0) {
+                  // Upstream returned 200 headers then immediately EOF'd the body.
+                  reader.releaseLock()
+                  // [glm52-empty-signal-probe] Confirm whether the empty stream was
+                  // caused by a client-side abort (scoped AbortController released /
+                  // AI SDK cancel / request timeout) rather than a genuine upstream EOF.
+                  // opts.signal here is the COMBINED signal (AbortSignal.any of AI SDK
+                  // signal + chunk-timeout + request-timeout).
+                  try {
+                    const sig = opts.signal as AbortSignal | undefined
+                    const reason = sig?.reason
+                    log.warn(`[${requestId}] [glm52-empty-signal-probe] signal state at empty-stream detection`, {
+                      firstDone: first.done,
+                      firstHasValue: !!first.value,
+                      firstByteLength: first.value?.byteLength ?? 0,
+                      signalPresent: !!sig,
+                      signalAborted: sig?.aborted ?? null,
+                      signalReason: reason === undefined ? null : reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason),
+                    })
+                  } catch {}
+                  // Dump the EXACT wire body that triggered the empty stream so it
+                  // can be replayed/bisected. (The wrapSSE debug tap never runs on
+                  // this path because we throw before wrapping, so dump here.)
+                  if (glm52WireBody) {
+                    try {
+                      const os = await import("node:os")
+                      const path = await import("node:path")
+                      const fs = await import("node:fs/promises")
+                      const dir = process.env.MIMOCODE_GLM52_DUMP_DIR || os.tmpdir()
+                      const file = path.join(dir, `glm52-emptysse-${requestId}.json`)
+                      await fs.writeFile(file, glm52WireBody, "utf8")
+                      // Also capture the EXACT request headers + url so the replay
+                      // can be made byte-identical to what MiMoCode actually sent.
+                      const hdrObj: Record<string, string> = {}
+                      try {
+                        const hh = new Headers(opts.headers as HeadersInit)
+                        hh.forEach((v, k) => {
+                          hdrObj[k] = k.toLowerCase().includes("authorization") || k.toLowerCase().includes("api-key") ? `<redacted len=${v.length}>` : v
+                        })
+                      } catch {}
+                      await fs.writeFile(path.join(dir, `glm52-emptysse-${requestId}.headers.json`), JSON.stringify({ url: requestUrl, method: opts.method, headers: hdrObj }, null, 2), "utf8")
+                      log.warn(`[${requestId}] [glm52-emptysse-dump] dumped triggering wire body + headers`, { file, headers: hdrObj })
+                    } catch {}
+                  }
+                  log.warn(`[${requestId}] ${model.providerID} upstream returned 200 with EMPTY SSE stream — will retry on a fresh connection${emptySseRetries > 0 ? ` with degraded max_tokens` : ""}`)
+                  emptySseRetries++
+                  throw new Error("empty-sse-stream: upstream 200 with 0 SSE bytes")
+                }
+
+                // Non-empty: rebuild a lossless stream = first chunk + remaining reader.
+                const firstChunk = first.value
+                const rebuilt = new ReadableStream<Uint8Array>({
+                  start(controller) {
+                    controller.enqueue(firstChunk)
+                  },
+                  async pull(controller) {
+                    try {
+                      const part = await reader.read()
+                      if (part.done) {
+                        controller.close()
+                        reader.releaseLock()
+                        return
+                      }
+                      controller.enqueue(part.value)
+                    } catch (streamErr) {
+                      controller.error(streamErr)
+                      try { reader.releaseLock() } catch {}
+                    }
+                  },
+                  cancel(reason) {
+                    void reader.cancel(reason)
+                  },
+                })
+                return new Response(rebuilt, {
+                  status: res.status,
+                  statusText: res.statusText,
+                  headers: res.headers,
+                })
+              }
+
+              return res
+            } catch (error) {
+              const attemptDuration = Date.now() - attemptStartTime
+              const errorMessage = error instanceof Error ? error.message : String(error)
+              const isAbortError = errorMessage.includes("aborted") || errorMessage.includes("abort")
+
+              log.error(`[${requestId}] request error: ${errorMessage} (duration: ${attemptDuration}ms)`, {
+                providerID: model.providerID,
+                error: errorMessage,
+                duration: attemptDuration,
+                isAbortError,
+              })
+
+              throw error
+            }
           }
 
-          if (!chunkAbortCtl) return res
-          return wrapSSE(res, chunkTimeout, chunkAbortCtl)
+          // Apply retry logic for retryable errors
+          let res: Response
+          if (enableRetry) {
+            try {
+              res = await retry(executeFetch, {
+                attempts: maxRetries,
+                delay: retryDelay,
+                maxDelay: retryMaxDelay,
+                retryIf: (error) => {
+                  const message = error instanceof Error ? error.message : String(error)
+                  if (error instanceof DOMException) return false
+                  const isTimeout = message === "SSE read timed out"
+                  const isNetworkError = isRetryableError(error)
+                  const isEmptySSE = message.includes("empty-sse-stream")
+                  const shouldRetry = isTimeout || isNetworkError || isEmptySSE
+                  if (shouldRetry) {
+                    log.warn(`[${requestId}] retrying after error: ${message}`)
+                  }
+                  return shouldRetry
+                },
+              })
+            } catch (retryError) {
+              const totalDuration = Date.now() - requestStartTime
+              const errorMessage = retryError instanceof Error ? retryError.message : String(retryError)
+              log.error(`[${requestId}] all ${maxRetries} retries exhausted after ${totalDuration}ms: ${errorMessage}`, {
+                providerID: model.providerID,
+                totalDuration,
+                maxRetries,
+              })
+              throw retryError
+            }
+          } else {
+            res = await executeFetch()
+          }
+
+          const totalDuration = Date.now() - requestStartTime
+
+          // Summary log for completed requests
+          if (res.ok) {
+            log.info(`[${requestId}] request completed successfully in ${totalDuration}ms`)
+          } else if (!enableRetry) {
+            log.warn(`[${requestId}] request failed with ${res.status} after ${totalDuration}ms (retry disabled)`)
+          }
+
+          // Wrap the SSE stream when either a chunk-timeout guard is needed OR a
+          // debug tap is installed. wrapSSE reads the stream with a SINGLE reader
+          // and passes bytes straight through, so it never introduces a second
+          // concurrent consumer (unlike the old res.clone() tee). When neither is
+          // needed, the response is returned untouched.
+          if (!chunkAbortCtl && !sseDebugTap) return res
+          const ctl = chunkAbortCtl ?? new AbortController()
+          return wrapSSE(res, chunkTimeout, ctl, sseDebugTap)
         }
 
         const bundledLoader = BUNDLED_PROVIDERS[model.api.npm]

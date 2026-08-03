@@ -20,6 +20,7 @@ import { renderActorNotification } from "@/inbox/render"
 import { Plugin, HookEvent } from "@/plugin"
 import { parseReturnHeader, type ReturnStatus } from "./return-header"
 import { Log } from "@/util"
+import { CoordinatorValidatorService, coordinatorValidatorLayer, generateAndPublishReport } from "./index"
 
 const log = Log.create({ service: "actor.spawn" })
 
@@ -482,6 +483,24 @@ export const layer = Layer.effect(
                   ...(parsed.summary ? { reportedSummary: parsed.summary } : {}),
                   ...(incompleteTasks.length > 0 ? { incompleteTasks } : {}),
                 })
+
+                // Generate and publish coordinator report if this is a coordinator agent
+                // This is a fire-and-forget operation - we don't block on it
+                if (input.parentActorID && input.agentType === "coordinator") {
+                  const parentID = input.parentActorID
+                  const parentSession = input.parentSessionID
+                  ;(async () => {
+                    try {
+                      const effect = Effect.gen(function* () {
+                        const validator = yield* CoordinatorValidatorService
+                        yield* generateAndPublishReport(parentSession!, parentID, validator)
+                      }).pipe(Effect.provide(coordinatorValidatorLayer))
+                      await (effect as any).runPromise()
+                    } catch (e) {
+                      log.warn("Failed to generate coordinator report", { error: String(e) })
+                    }
+                  })()
+                }
 
                 // === postStop ReAct loop ===
                 // Caller has already resolved; new finalTexts are not propagated.

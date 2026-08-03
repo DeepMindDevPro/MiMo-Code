@@ -570,6 +570,14 @@ export type EventSessionRetryAttempt = {
   }
 }
 
+export type EventSessionRetry = {
+  type: "session.retry"
+  properties: {
+    sessionID: string
+    input: string
+  }
+}
+
 export type EventHookExecuted = {
   type: "hook.executed"
   properties: {
@@ -747,6 +755,10 @@ export type SessionStatus =
       type: "idle"
     }
   | {
+      type: "running"
+      time: number
+    }
+  | {
       type: "retry"
       attempt: number
       message: string
@@ -755,6 +767,11 @@ export type SessionStatus =
   | {
       type: "busy"
       message?: string
+    }
+  | {
+      type: "error"
+      message: string
+      retryable?: boolean
     }
 
 export type EventSessionStatus = {
@@ -1519,6 +1536,7 @@ export type GlobalEvent = {
     | EventActorRegistered
     | EventActorStatus
     | EventActorStuck
+    | EventCoordinatorReport
     | EventWriterCachePerf
     | EventInboxArrived
     | EventTaskCreated
@@ -2748,6 +2766,7 @@ export type Event =
   | EventActorRegistered
   | EventActorStatus
   | EventActorStuck
+  | EventCoordinatorReport
   | EventWriterCachePerf
   | EventInboxArrived
   | EventTaskCreated
@@ -2784,6 +2803,7 @@ export type Event =
   | EventSessionDiff
   | EventSessionError
   | EventSessionRetryAttempt
+  | EventSessionRetry
   | EventHookExecuted
   | EventHookReactReentered
   | EventHookReactMaxReached
@@ -6768,6 +6788,43 @@ export type FormatterStatusResponses = {
    * Formatter status
    */
   200: Array<FormatterStatus>
+}
+
+export type CoordinationViolation = {
+  type: "serial_instead_of_parallel" | "no_spawn_after_replan" | "synthesize_missing" | "status_not_checked"
+  message: string
+  timestamp: number
+  severity: "warning" | "error"
+  suggested_fix?: string
+}
+
+export type CoordinationMetrics = {
+  session_id: string
+  coordinator_actor_id: string
+  spawn_count: number
+  parallel_spawns: number
+  serial_spawns: number
+  average_spawn_interval_ms: number
+  violations: CoordinationViolation[]
+  quality_score: number
+  started_at: number
+  completed_at?: number
+  is_parallel: boolean
+  was_replanned: boolean
+}
+
+export type EventCoordinatorReport = {
+  type: "coordinator.report_generated"
+  properties: {
+    sessionID: string
+    coordinatorActorID: string
+    isValidCoordination: boolean
+    isParallel: boolean
+    metrics: CoordinationMetrics
+    violations: CoordinationViolation[]
+    qualityScore: number
+    recommendations: string[]
+  }
 }
 
 export type FormatterStatusResponse = FormatterStatusResponses[keyof FormatterStatusResponses]

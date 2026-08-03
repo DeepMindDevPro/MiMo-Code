@@ -1,7 +1,10 @@
 import { APICallError } from "ai"
 import { STATUS_CODES } from "http"
 import { iife } from "@/util/iife"
+import { create as createLog } from "@/util/log"
 import type { ProviderID } from "./schema"
+
+const log = createLog({ service: "provider" })
 
 // Adapted from overflow detection patterns in:
 // https://github.com/badlogic/pi-mono/blob/main/packages/ai/src/utils/overflow.ts
@@ -77,6 +80,13 @@ function message(providerID: ProviderID, e: APICallError) {
         const err = STATUS_CODES[e.statusCode]
         if (err) return err
       }
+      log.error("API error with empty message", {
+        providerID,
+        statusCode: e.statusCode,
+        responseBody: e.responseBody,
+        responseHeaders: e.responseHeaders,
+        isRetryable: e.isRetryable,
+      })
       return "Unknown error"
     }
 

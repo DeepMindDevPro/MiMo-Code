@@ -70,8 +70,15 @@ export const make = <A, E = never>(
       (st) =>
         [
           Effect.gen(function* () {
-            if (st._tag === "Running" && st.run.id === id) yield* idle
-            yield* complete(done, exit)
+            if (st._tag === "Running" && st.run.id === id) {
+              try {
+                yield* idle
+              } finally {
+                yield* complete(done, exit)
+              }
+            } else {
+              yield* complete(done, exit)
+            }
           }),
           st._tag === "Running" && st.run.id === id ? ({ _tag: "Idle" } as const) : st,
         ] as const,
@@ -111,7 +118,28 @@ export const make = <A, E = never>(
           case "ShellThenRun":
             if (opts?.onReentryWarn)
               yield* opts.onReentryWarn({ label: opts.label ?? "(unlabeled)", existingRunId: st.run.id })
-            return [Deferred.await(st.run.done), st] as const
+            return [
+              Deferred.await(st.run.done).pipe(
+                Effect.timeout("15 minutes"),
+                Effect.exit,
+                Effect.flatMap((exit) =>
+                  exit._tag === "Success"
+                    ? Effect.succeed(exit.value)
+                    : exit._tag === "Failure" &&
+                      exit.cause?._tag === "Fail" &&
+                      typeof exit.cause.error?.message === "string" &&
+                      exit.cause.error.message.includes("timed out")
+                      ? Effect.gen(function* () {
+                          yield* Fiber.interrupt(st.run.fiber)
+                          yield* Effect.sleep("1 second")
+                          yield* idleIfCurrent()
+                          return yield* Effect.fail(new Error("ensureRunning: existing run timed out after 15 minutes"))
+                        })
+                      : Effect.fail(Cause.unsafeStripNullable(exit.cause)),
+                ),
+              ),
+              st,
+            ] as const
           case "Shell": {
             const run = {
               id: next(),
@@ -171,7 +199,10 @@ export const make = <A, E = never>(
         return [
           Effect.gen(function* () {
             yield* Fiber.interrupt(st.run.fiber)
-            yield* Deferred.await(st.run.done).pipe(Effect.exit, Effect.asVoid)
+            yield* Deferred.await(st.run.done)
+              .pipe(Effect.exit, Effect.asVoid)
+              .pipe(Effect.timeout("5 seconds"))
+              .pipe(Effect.orElse(() => Effect.void))
             yield* idleIfCurrent()
           }),
           { _tag: "Idle" } as const,
@@ -187,8 +218,8 @@ export const make = <A, E = never>(
       case "ShellThenRun":
         return [
           Effect.gen(function* () {
-            yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.asVoid)
-            yield* stopShell(st.shell)
+            yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.catchAll(() => Effect.void))
+            yield* stopShell(st.shell).pipe(Effect.catchAll(() => Effect.void))
             yield* idleIfCurrent()
           }),
           { _tag: "Idle" } as const,

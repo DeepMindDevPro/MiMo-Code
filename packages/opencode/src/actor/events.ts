@@ -2,6 +2,7 @@ import { BusEvent } from "@/bus/bus-event"
 import { SessionID } from "@/session/schema"
 import { ActorStatus, ActorOutcome, SpawnMode } from "./schema"
 import z from "zod"
+import type { CoordinationViolation } from "./coordinator-validator"
 
 export const ActorRegistered = BusEvent.define(
   "actor.registered",
@@ -63,5 +64,42 @@ export const InboxArrived = BusEvent.define(
     senderActorID: z.string().optional(),
     inboxID: z.string(),
     type: z.string(),
+  }),
+)
+
+const CoordinationViolationSchema = z.object({
+  type: z.enum(["serial_instead_of_parallel", "no_spawn_after_replan", "synthesize_missing", "status_not_checked"]),
+  message: z.string(),
+  timestamp: z.number(),
+  severity: z.enum(["warning", "error"]),
+  suggested_fix: z.string().optional(),
+})
+
+const CoordinationMetricsSchema = z.object({
+  session_id: SessionID.zod,
+  coordinator_actor_id: z.string(),
+  spawn_count: z.number(),
+  parallel_spawns: z.number(),
+  serial_spawns: z.number(),
+  average_spawn_interval_ms: z.number(),
+  violations: z.array(CoordinationViolationSchema),
+  quality_score: z.number(),
+  started_at: z.number(),
+  completed_at: z.number().optional(),
+  is_parallel: z.boolean(),
+  was_replanned: z.boolean(),
+})
+
+export const CoordinatorReportGenerated = BusEvent.define(
+  "coordinator.report_generated",
+  z.object({
+    sessionID: SessionID.zod,
+    coordinatorActorID: z.string(),
+    isValidCoordination: z.boolean(),
+    isParallel: z.boolean(),
+    metrics: CoordinationMetricsSchema,
+    violations: z.array(CoordinationViolationSchema),
+    qualityScore: z.number(),
+    recommendations: z.array(z.string()),
   }),
 )

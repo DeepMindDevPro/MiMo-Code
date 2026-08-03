@@ -1,4 +1,4 @@
-import { Cause, Deferred, Effect, Layer, Context, Scope } from "effect"
+import { Cause, Deferred, Duration, Effect, Layer, Context, Scope } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { SYSTEM_SPAWNED_AGENT_TYPES } from "@/agent/config"
@@ -25,7 +25,9 @@ import { Log } from "@/util"
 import { isRecord } from "@/util/record"
 import { createTextNgramMonitor, type TextNgramMonitor } from "./prompt/text-ngram-detection"
 import { SessionPrompt } from "./prompt"
-import { executeWithTimeout, DEFAULT_TIMEOUT_MS, type ParallelExecuteOptions } from "./processor-executor"
+import { executeWithTimeout, executeToolParallel, DEFAULT_TIMEOUT_MS, type ParallelExecuteOptions, type ParallelExecuteResult } from "./processor-executor"
+import { buildDependencyGraph, topologicalSort } from "./processor-deps"
+import { computeMetrics, type ToolExecutionResult } from "./processor-metrics"
 
 export interface ParallelConfig {
   enabled: boolean
@@ -46,38 +48,18 @@ function getParallelConfig(config: { experimental?: { parallelToolExecution?: { 
 const DOOM_LOOP_THRESHOLD = 3
 const log = Log.create({ service: "session.processor" })
 
-// 网络错误模式列表 - 用于自动恢复
-const NETWORK_ERROR_PATTERNS = [
-  "empty-sse-stream",
-  "upstream 200 with 0 SSE bytes",
-  "operation timeout",
-  "operation timed out",
-  "connection reset",
-  "socket hang up",
-  "ETIMEDOUT",
-  "ECONNRESET",
-  "network connection was lost",
-  "failed to fetch",
-  "econnreset",
-  "etimedout",
-]
-
-// 自动恢复配置
-const AUTO_RETRY_MAX_ATTEMPTS = 3
-const AUTO_RETRY_BASE_DELAY_MS = 2000
-const AUTO_RETRY_MAX_DELAY_MS = 30000
-
-function isNetworkError(error: unknown): boolean {
-  if (!error) return false
-  const message = String(error instanceof Error ? error.message : error).toLowerCase()
-  return NETWORK_ERROR_PATTERNS.some((pattern) => message.includes(pattern.toLowerCase()))
+// 自动重试配置 - 用于 8 小时长任务的无值守恢复
+const AUTO_RETRY_CONFIG = {
+  maxAttempts: 3,
+  baseDelayMs: 2000,
+  maxDelayMs: 30000,
+  // 降级策略：每次重试减少 max_tokens 以避免触发 same EOF
+  degradeMaxTokens: true,
+  degradeFactor: 0.8, // 每次重试减少 20% max_tokens
+  minMaxTokensFloor: 1024, // 最小不低于 1024 tokens
 }
 
-function computeRetryDelay(attempt: number): number {
-  const delay = AUTO_RETRY_BASE_DELAY_MS * Math.pow(2, attempt)
-  const jitter = 1 + (Math.random() * 0.3 - 0.15) // ±15% jitter
-  return Math.min(Math.floor(delay * jitter), AUTO_RETRY_MAX_DELAY_MS)
-}
+export { AUTO_RETRY_CONFIG }
 
 export type Result = "overflow" | "stop" | "continue" | "text-repeat"
 
@@ -728,13 +710,6 @@ export const layer: Layer.Layer<
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
         slog.error("process", { error: errorMessage(e), stack: e instanceof Error ? e.stack : undefined })
-        // Log retry exhaustion specifically: when the processor reaches halt after
-        // SessionRetry.policy retries (5xx, timeout, etc.), the error has already
-        // been retried up to MAX_PROCESSOR_RETRIES times. This helps distinguish
-        // "first failure" from "exhausted all retries" in logs.
-        // Note: empty-sse-stream is NOT retried at Session layer (only at Provider
-        // layer), so this block is unreachable for that error — the Provider already
-        // handles its own retries with degraded max_tokens fallback.
         const error = parse(e)
         if (MessageV2.ContextOverflowError.isInstance(error)) {
           ctx.needsOverflowHandling = true
@@ -753,6 +728,12 @@ export const layer: Layer.Layer<
             message: errorMessage(e),
             retryable,
           })
+          if (retryable) {
+            slog.warn("all retries exhausted", {
+              error: errorMessage(e),
+              suggestion: "8-hour task can now be retried manually or a new session started",
+            })
+          }
         }
       })
 
@@ -774,6 +755,7 @@ export const layer: Layer.Layer<
             yield* stream.pipe(
               Stream.tap((event) => handleEvent(event)),
               Stream.takeUntil(() => ctx.needsOverflowHandling || ctx.textNgramRepeat),
+              Stream.timeout(Duration.minutes(15)),
               Stream.runDrain,
             )
           }).pipe(
@@ -902,70 +884,230 @@ export const layer: Layer.Layer<
               } as unknown as StreamEvent)
             }
 
-            for (const call of input.toolCalls) {
-              if (ctx.needsOverflowHandling) break
-              yield* handleEvent({
-                type: "tool-input-start",
-                id: call.toolCallId,
-                toolName: call.toolName,
-                providerMetadata: call.providerMetadata,
-              } as unknown as StreamEvent)
-              yield* handleEvent({
-                type: "tool-call",
-                toolCallId: call.toolCallId,
-                toolName: call.toolName,
-                input: call.input,
-                providerMetadata: call.providerMetadata,
-              } as unknown as StreamEvent)
+            // 工具执行：并行或顺序
+            if (parallelConfig.enabled && input.toolCalls.length > 1) {
+              // 并行执行模式
+              slog.info("parallel-execution", { 
+                toolCount: input.toolCalls.length,
+                maxConcurrency: parallelConfig.maxConcurrency,
+                analyzeDeps: parallelConfig.analyzeDependencies,
+              })
 
-              const t = input.tools[call.toolName]
-              if (!t || !t.execute) {
-                yield* handleEvent({
-                  type: "tool-error",
-                  toolCallId: call.toolCallId,
-                  toolName: call.toolName,
-                  input: call.input,
-                  error: new Error(`Tool "${call.toolName}" has no executor`),
-                } as unknown as StreamEvent)
-                continue
+              // 依赖分析（如果启用）
+              const groups = parallelConfig.analyzeDependencies 
+                ? topologicalSort(buildDependencyGraph(input.toolCalls))
+                : [{ level: 0, calls: input.toolCalls }]
+
+              slog.info("dependency-analysis", { 
+                levels: groups.length,
+                levelSizes: groups.map(g => g.calls.length),
+              })
+
+              // 分层并行执行
+              const allResults: ParallelExecuteResult[] = []
+              const batchId = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+              const overallStartTime = Date.now()
+              const batchMetrics: { level: number; duration: number; toolCount: number }[] = []
+
+              for (let groupIdx = 0; groupIdx < groups.length; groupIdx++) {
+                if (ctx.needsOverflowHandling) break
+                const group = groups[groupIdx]
+
+                // 发送所有工具的 input-start 和 tool-call 事件
+                for (const call of group.calls) {
+                  yield* handleEvent({
+                    type: "tool-input-start",
+                    id: call.toolCallId,
+                    toolName: call.toolName,
+                    providerMetadata: call.providerMetadata,
+                  } as unknown as StreamEvent)
+                  yield* handleEvent({
+                    type: "tool-call",
+                    toolCallId: call.toolCallId,
+                    toolName: call.toolName,
+                    input: call.input,
+                    providerMetadata: call.providerMetadata,
+                  } as unknown as StreamEvent)
+                }
+
+                // 并行执行这一层级的所有工具
+                const groupStartTime = Date.now()
+                const results = yield* executeToolParallel(
+                  group.calls,
+                  input.tools,
+                  { maxConcurrency: parallelConfig.maxConcurrency, timeoutMs: parallelConfig.timeoutMs },
+                  ctrl.signal,
+                  input.messages,
+                )
+                const groupDuration = Date.now() - groupStartTime
+                allResults.push(...results)
+                batchMetrics.push({ level: groupIdx, duration: groupDuration, toolCount: group.calls.length })
+
+                // 批次执行监控指标
+                const groupToolNames = group.calls.map(c => c.toolName)
+                const groupDurations = results.map(r => r.duration)
+                const avgDuration = groupDurations.reduce((a, b) => a + b, 0) / groupDurations.length
+                const maxDuration = Math.max(...groupDurations)
+                const successCount = results.filter(r => r.ok).length
+                const concurrencyUtilized = Math.min(group.calls.length, parallelConfig.maxConcurrency)
+
+                slog.info("parallel-batch-metrics", {
+                  session_id: ctx.sessionID,
+                  batch_id: `${batchId}-level-${groupIdx}`,
+                  level: groupIdx,
+                  tool_count: group.calls.length,
+                  tool_names: groupToolNames,
+                  total_duration_ms: groupDuration,
+                  avg_duration_ms: avgDuration,
+                  max_duration_ms: maxDuration,
+                  min_duration_ms: Math.min(...groupDurations),
+                  success_count: successCount,
+                  error_count: group.calls.length - successCount,
+                  concurrency_utilized: concurrencyUtilized,
+                  concurrency_efficiency: (concurrencyUtilized / parallelConfig.maxConcurrency * 100).toFixed(1) + "%",
+                })
+
+                // 处理结果
+                for (const result of results) {
+                  const call = group.calls.find(c => c.toolCallId === result.toolCallId)
+                  if (!call) continue
+
+                  if (!result.ok) {
+                    yield* handleEvent({
+                      type: "tool-error",
+                      toolCallId: result.toolCallId,
+                      toolName: call.toolName,
+                      input: call.input,
+                      error: result.error,
+                    } as unknown as StreamEvent)
+                  } else {
+                    yield* handleEvent({
+                      type: "tool-result",
+                      toolCallId: result.toolCallId,
+                      toolName: call.toolName,
+                      input: call.input,
+                      output: result.output,
+                    } as unknown as StreamEvent)
+                  }
+                }
               }
 
-              const outcome = yield* executeWithTimeout(
-                Effect.tryPromise({
-                  try: () =>
-                    t.execute!(call.input, {
-                      toolCallId: call.toolCallId,
-                      messages: input.messages,
-                      abortSignal: ctrl.signal,
-                    }),
-                  catch: (e) => e,
-                }),
-                { timeoutMs: parallelConfig.timeoutMs },
-              ).pipe(
-                Effect.map((output) => ({ ok: true as const, output })),
-                Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
-              )
+              // 并行执行汇总指标
+              if (allResults.length > 0) {
+                const overallDuration = Date.now() - overallStartTime
+                const toolResults: ToolExecutionResult[] = allResults.map(r => ({
+                  ok: r.ok,
+                  duration: r.duration,
+                  timedOut: r.error instanceof Error && r.error.message.includes("timed out"),
+                }))
+                const metrics = computeMetrics(toolResults, {
+                  maxConcurrency: parallelConfig.maxConcurrency,
+                  actualDuration: overallDuration,
+                })
+                const avgToolDuration = allResults.reduce((sum, r) => sum + r.duration, 0) / allResults.length
+                const theoreticalSequential = allResults.length * avgToolDuration
+                const theoreticalParallelBatches = Math.ceil(allResults.length / parallelConfig.maxConcurrency) * avgToolDuration
+                const efficiency = (theoreticalSequential / overallDuration / (allResults.length / parallelConfig.maxConcurrency)) * 100
+                const successCount = allResults.filter(r => r.ok).length
 
-              if (!outcome.ok) {
+                slog.info("parallel-execution-metrics", {
+                  session_id: ctx.sessionID,
+                  batch_id: batchId,
+                  // 基础信息
+                  tool_count: allResults.length,
+                  max_concurrency: parallelConfig.maxConcurrency,
+                  batch_count: groups.length,
+                  dependency_levels: groups.length,
+                  tool_names: input.toolCalls.map(c => c.toolName),
+                  // 耗时指标
+                  total_duration_ms: overallDuration,
+                  avg_duration_ms: metrics.avgDuration,
+                  max_duration_ms: metrics.maxDuration,
+                  min_duration_ms: metrics.minDuration,
+                  // 加速比指标
+                  theoretical_sequential_ms: Math.round(theoreticalSequential),
+                  theoretical_parallel_ms: Math.round(theoreticalParallelBatches),
+                  parallel_speedup: metrics.parallelSpeedup.toFixed(2) + "x",
+                  speedup_vs_sequential: (theoreticalSequential / overallDuration).toFixed(2) + "x",
+                  // 效率指标
+                  efficiency_percent: efficiency.toFixed(1) + "%",
+                  theoretical_efficiency: (theoreticalSequential / theoreticalParallelBatches / (theoreticalSequential / theoreticalParallelBatches) * 100).toFixed(1) + "%",
+                  // 批次详情
+                  batch_details: batchMetrics.map(b => ({
+                    level: b.level,
+                    tool_count: b.toolCount,
+                    duration_ms: b.duration,
+                  })),
+                  // 成功率
+                  success_count: successCount,
+                  error_count: allResults.length - successCount,
+                  timeout_count: metrics.timeoutCount,
+                  success_rate: (metrics.successRate * 100).toFixed(1) + "%",
+                })
+              }
+            } else {
+              // 顺序执行模式（原有逻辑）
+              for (const call of input.toolCalls) {
+                if (ctx.needsOverflowHandling) break
                 yield* handleEvent({
-                  type: "tool-error",
+                  type: "tool-input-start",
+                  id: call.toolCallId,
+                  toolName: call.toolName,
+                  providerMetadata: call.providerMetadata,
+                } as unknown as StreamEvent)
+                yield* handleEvent({
+                  type: "tool-call",
                   toolCallId: call.toolCallId,
                   toolName: call.toolName,
                   input: call.input,
-                  error: outcome.error,
+                  providerMetadata: call.providerMetadata,
                 } as unknown as StreamEvent)
-              } else {
-                // The execute closure resolves with { title, metadata, output, attachments }.
-                // Feeding it through the tool-result handler completes the part
-                // (unless execute already completed it on abort — completeToolCall
-                // is a no-op once the part is no longer "running").
-                yield* handleEvent({
-                  type: "tool-result",
-                  toolCallId: call.toolCallId,
-                  toolName: call.toolName,
-                  input: call.input,
-                  output: outcome.output,
-                } as unknown as StreamEvent)
+
+                const t = input.tools[call.toolName]
+                if (!t || !t.execute) {
+                  yield* handleEvent({
+                    type: "tool-error",
+                    toolCallId: call.toolCallId,
+                    toolName: call.toolName,
+                    input: call.input,
+                    error: new Error(`Tool "${call.toolName}" has no executor`),
+                  } as unknown as StreamEvent)
+                  continue
+                }
+
+                const outcome = yield* executeWithTimeout(
+                  Effect.tryPromise({
+                    try: () =>
+                      t.execute!(call.input, {
+                        toolCallId: call.toolCallId,
+                        messages: input.messages,
+                        abortSignal: ctrl.signal,
+                      }),
+                    catch: (e) => e,
+                  }),
+                  { timeoutMs: parallelConfig.timeoutMs },
+                ).pipe(
+                  Effect.map((output) => ({ ok: true as const, output })),
+                  Effect.catch((error) => Effect.succeed({ ok: false as const, error })),
+                )
+
+                if (!outcome.ok) {
+                  yield* handleEvent({
+                    type: "tool-error",
+                    toolCallId: call.toolCallId,
+                    toolName: call.toolName,
+                    input: call.input,
+                    error: outcome.error,
+                  } as unknown as StreamEvent)
+                } else {
+                  yield* handleEvent({
+                    type: "tool-result",
+                    toolCallId: call.toolCallId,
+                    toolName: call.toolName,
+                    input: call.input,
+                    output: outcome.output,
+                  } as unknown as StreamEvent)
+                }
               }
             }
 

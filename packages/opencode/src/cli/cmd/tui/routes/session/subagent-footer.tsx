@@ -8,17 +8,39 @@ import { useCommandDialog } from "@tui/component/dialog-command"
 import { useKeybind } from "../../context/keybind"
 import { Locale } from "@/util"
 import { useTerminalDimensions } from "@opentui/solid"
+import type { CoordinatorReportData } from "@tui/context/sync"
 
 export function SubagentFooter() {
   const route = useRouteData("session")
   const sync = useSync()
   const currentAgentID = useCurrentAgentID()
 
+  const sessionStatus = createMemo(() => {
+    return sync.data.session_status?.[route.sessionID]
+  })
+
+  const retryStatus = createMemo(() => {
+    const s = sessionStatus()
+    if (s?.type === "retry") return s as { attempt: number }
+    return undefined
+  })
+
   const actors = createMemo(() =>
     (sync.data.actor[route.sessionID] ?? [])
       .filter((a) => a.mode === "subagent")
       .toSorted((a, b) => a.time_created - b.time_created),
   )
+
+  const coordinator = createMemo(() =>
+    (sync.data.actor[route.sessionID] ?? [])
+      .filter((a) => a.agent === "coordinator")
+      .toSorted((a, b) => a.time_created - b.time_created)[0],
+  )
+
+  const coordinatorReport = createMemo<CoordinatorReportData | undefined>(() => {
+    const coord = coordinator()
+    return coord?.coordinator_report
+  })
 
   const subagentInfo = createMemo(() => {
     const cur = currentAgentID()
@@ -31,6 +53,15 @@ export function SubagentFooter() {
       total: list.length,
       status: entry?.status,
     }
+  })
+
+  const qualityLabel = createMemo(() => {
+    const report = coordinatorReport()
+    if (!report) return undefined
+    if (report.qualityScore >= 90) return { text: "Excellent", fg: "green" }
+    if (report.qualityScore >= 70) return { text: "Good", fg: "cyan" }
+    if (report.qualityScore >= 50) return { text: "Fair", fg: "yellow" }
+    return { text: "Poor", fg: "red" }
   })
 
   const messages = createMemo(
@@ -92,13 +123,29 @@ export function SubagentFooter() {
             <Show when={subagentInfo().total > 0}>
               <text style={{ fg: theme.textMuted }}>
                 ({subagentInfo().index} of {subagentInfo().total})
-                <Show when={subagentInfo().status}>{` · ${subagentInfo().status}`}</Show>
+                <Show when={retryStatus()}>
+                  {` · `}
+                  <span style={{ fg: "yellow" }}>⟳ Retry #{retryStatus()!.attempt}</span>
+                </Show>
+                <Show when={sessionStatus()?.type !== "retry" && subagentInfo().status}>
+                  {` · ${subagentInfo().status}`}
+                </Show>
               </text>
             </Show>
             <Show when={usage()}>
               {(item) => (
                 <text fg={theme.textMuted} wrapMode="none">
                   {[item().context, item().cost].filter(Boolean).join(" · ")}
+                </text>
+              )}
+            </Show>
+            <Show when={coordinatorReport()}>
+              {(report) => (
+                <text fg={qualityLabel()?.fg as any}>
+                  {` · `}
+                  <b>Coord:</b> {report().spawnCount} spawns
+                  {report().isParallel ? " (parallel)" : ` (${report().serialSpawns} serial)`}
+                  {report().violations.length > 0 && ` · ${report().violations.length} issues`}
                 </text>
               )}
             </Show>

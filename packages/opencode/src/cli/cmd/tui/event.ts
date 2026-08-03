@@ -53,4 +53,11 @@ export const TuiEvent = {
         .describe("Display labels of loaded instruction files: worktree-relative path, ~-path, or absolute"),
     }),
   ),
+  SessionRetry: BusEvent.define(
+    "session.retry",
+    z.object({
+      sessionID: SessionID.zod.describe("Session ID to retry"),
+      input: z.string().describe("Original input text to re-submit"),
+    }),
+  ),
 }

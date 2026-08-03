@@ -31,13 +31,26 @@ opencode-dev
 UPCOMING_CHANGELOG.md
 
 # GLM-5.2 test scripts (contain API key references)
-test_glm52*.mjs
-scripts/test_glm52*.py
+test[-_]glm52*.mjs
+test[-_]glm52*.py
+**/test[-_]glm52*.mjs
+**/test[-_]glm52*.py
 .env.glm52
 *.bun-build
 *.tsbuildinfo
 .dev-home/
 packages/opencode/test/workflow/e2e-llm-autonomy.test.ts
+
+# Local planning documents (may contain internal info)
+plans/
+.workflow-results/
+doc_plan/
+
+# Local research snapshots
+packages/opencode/agenticseek_page.jpg
+packages/opencode/claude-video-page.yml
+packages/opencode/claude-video-stars.yml
+packages/opencode/interleaved-test-results.json
 
 # Logs
 *.log
@@ -67,10 +80,11 @@ experiment/last-outcome.json
 
 # Local analysis docs & scripts (not for upstream)
 .joycode/
-/*.md
+*.md
 /*.sh
 scripts/
 docs/
+packages/opencode/script/
 packages/opencode/1
 packages/opencode/test/lsp/logging-verify.test.ts
 

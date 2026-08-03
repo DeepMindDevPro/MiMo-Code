@@ -67,6 +67,7 @@ import { DialogSessionRename } from "../../component/dialog-session-rename"
 import { Sidebar } from "./sidebar"
 import { SubagentFooter } from "./subagent-footer.tsx"
 import { DialogSubagent } from "./dialog-subagent.tsx"
+import { RetryBanner, useRetryInfo, useSessionError, usePendingInput } from "./retry-banner.tsx"
 import { Flag } from "@/flag/flag"
 import { LANGUAGE_EXTENSIONS } from "@/lsp/language"
 import parsers from "../../../../../../parsers-config.ts"
@@ -1064,6 +1065,40 @@ export function Session() {
     }
   })
 
+  const retryInfo = useRetryInfo()
+  const sessionError = useSessionError()
+  const pendingInput = usePendingInput()
+  const [manualRetryCount, setManualRetryCount] = createSignal(0)
+  const MAX_MANUAL_RETRY = 3
+
+  const handleRetry = () => {
+    const input = pendingInput()
+    if (!input) return
+    const count = manualRetryCount()
+    if (count >= MAX_MANUAL_RETRY) return
+    setManualRetryCount(count + 1)
+    const sid = route.sessionID
+    sync.set("session_status", sid, { type: "idle" })
+    void sdk.client.session
+      .promptAsync({
+        sessionID: sid,
+        parts: [{ type: "text", text: input }],
+      })
+      .catch(() => {})
+  }
+
+  const retryText = createMemo(() => {
+    const count = manualRetryCount()
+    if (sessionError() && !retryInfo()) {
+      if (count >= MAX_MANUAL_RETRY) {
+        return ` — max retries reached, refresh to start over`
+      }
+      const remaining = MAX_MANUAL_RETRY - count
+      return ` — press Enter or retype to retry (${remaining} left)`
+    }
+    return undefined
+  })
+
   // snap to bottom when session changes
   createEffect(on(() => route.sessionID, toBottom))
 
@@ -1108,6 +1143,14 @@ export function Session() {
               scrollAcceleration={scrollAcceleration()}
             >
               <box height={1} />
+              <RetryBanner
+                retryInfo={retryInfo}
+                errorInfo={sessionError}
+                pendingInput={pendingInput}
+                onRetry={handleRetry}
+                retryText={retryText}
+                onRetryAttempt={() => setManualRetryCount((c) => c + 1)}
+              />
               <For each={messages()}>
                 {(message, index) => (
                   <Switch>

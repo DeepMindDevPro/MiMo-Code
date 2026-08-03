@@ -30,6 +30,16 @@ const INTENT_WITHOUT_ACTION_PATTERN =
 const REFUSAL_PATTERN = /(不能|无法|拒绝|不予|不便|不想|不做|不可以|无法帮|认为|觉得|应该|建议|方案|can't|cannot|won't|decline|refuse|unable|think|believe|should|recommend)/i
 
 /**
+ * Check if the model is GLM-5.2 (reasoning model with preserved thinking).
+ * GLM-5.2 has special behavior patterns that require different classification logic.
+ */
+function isGLM52Model(lastUser: MessageV2.User): boolean {
+  const providerID = lastUser.model?.providerID
+  const modelID = lastUser.model?.modelID
+  return providerID === "glm52" || providerID === "glm52-gateway" || (modelID ? modelID.toLowerCase().includes("glm-5") : false)
+}
+
+/**
  * Outcome of classifying a single assistant step. Pure data — `runLoop` decides
  * what side effect (nudge / retry / error / break) each category triggers.
  *
@@ -164,7 +174,55 @@ export function classifyAssistantStep(input: {
     )
   )
     return assistant.finish === "other" ? { type: "final", degraded: true } : { type: "final" }
-  if (input.parts.some((part) => part.type === "reasoning" && part.text.trim().length > 0))
-    return { type: "think-only" }
+
+  // 8.5 GLM-5.2 special handling: think-only or empty output
+  // GLM-5.2 with reasoning_effort=max produces extensive reasoning output that may
+  // be interleaved with the response. If there's substantial reasoning content,
+  // give the model a chance to produce actual output rather than immediately
+  // failing with "empty output".
+  const hasReasoning = input.parts.some(
+    (part) => part.type === "reasoning" && part.text.trim().length > 0,
+  )
+  const isGLM52 = isGLM52Model(input.lastUser)
+
+  if (hasReasoning) {
+    // For GLM-5.2, check if reasoning is substantial (indicating the model is working)
+    // If so, treat as think-only and let autoContinueInvalidOutput handle it.
+    // For other models, immediately return think-only.
+    if (isGLM52) {
+      const reasoningParts = input.parts.filter(
+        (part): part is MessageV2.ReasoningPart =>
+          part.type === "reasoning" && part.text.trim().length > 0,
+      )
+      const totalReasoningLength = reasoningParts.reduce(
+        (sum, part) => sum + part.text.trim().length,
+        0,
+      )
+      // P0 fix: threshold lowered 500→100. Previously, GLM-5.2 streams that
+      // produced 100-500 chars of reasoning before truncation/budget exhaustion
+      // fell through to §9 "glm52-empty-output" and surfaced as an invalid
+      // classification — the model was clearly working but the threshold was
+      // too strict. Routing short-reasoning cases through the think-only nudge
+      // gives the model a second chance to emit actual output.
+      if (totalReasoningLength > 100) {
+        return { type: "think-only" }
+      }
+      // Short reasoning may indicate GLM-5.2 is about to produce output
+      // But if no tool call follows, we'll fall through to empty output below
+    } else {
+      return { type: "think-only" }
+    }
+  }
+
+  // 9. Empty output: no text, no substantial reasoning
+  // For GLM-5.2, this is more likely a transient issue (streaming timeout, SSE parsing)
+  // than an actual model failure. The model will be nudged to continue.
+  if (isGLM52) {
+    return {
+      type: "invalid",
+      reason: "glm52-empty-output: no usable content (text/reasoning/tool). GLM-5.2 may need more time.",
+    }
+  }
+
   return { type: "invalid", reason: "empty output" }
 }

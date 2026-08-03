@@ -18,6 +18,9 @@ import { InstanceState } from "@/effect"
 import { isOverflow as overflow, usable } from "./overflow"
 import { makeRuntime } from "@/effect/run-service"
 import { fn } from "@/util/fn"
+import { IntelligentSummary } from "./intelligent-summary"
+import { ConfigSummary } from "@/config/summary"
+export { IntelligentSummary }
 
 const log = Log.create({ service: "session.compaction" })
 
@@ -103,6 +106,8 @@ export const layer: Layer.Layer<
   | Plugin.Service
   | SessionProcessor.Service
   | Provider.Service
+  | IntelligentSummary.Service
+  | ConfigSummary.Service
 > = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -113,6 +118,8 @@ export const layer: Layer.Layer<
     const plugin = yield* Plugin.Service
     const processors = yield* SessionProcessor.Service
     const provider = yield* Provider.Service
+    const summary = yield* IntelligentSummary.Service
+    const summaryConfig = yield* ConfigSummary.Service
 
     const isOverflow = Effect.fn("SessionCompaction.isOverflow")(function* (input: {
       tokens: MessageV2.Assistant["tokens"]
@@ -282,7 +289,11 @@ export const layer: Layer.Layer<
         { sessionID: input.sessionID },
         { context: [], prompt: undefined },
       )
-      const defaultPrompt = `When constructing the summary, try to stick to this template:
+      let prompt: string
+      if (compacting.prompt) {
+        prompt = compacting.prompt
+      } else if (!summaryConfig.enabled) {
+        const defaultPrompt = `When constructing the summary, try to stick to this template:
 ---
 ## Goal
 
@@ -305,8 +316,25 @@ export const layer: Layer.Layer<
 
 [Construct a structured list of relevant files that have been read, edited, or created that pertain to the task at hand. If all the files in a directory are relevant, include the path to the directory.]
 ---`
-
-      const prompt = compacting.prompt ?? [defaultPrompt, ...compacting.context].join("\n\n")
+        prompt = [defaultPrompt, ...compacting.context].join("\n\n")
+      } else {
+        const complexity = yield* summary.analyzeComplexity(selected.head)
+        const budget = yield* summary.estimateSummaryTokens(selected.head)
+        let effectiveComplexity = complexity
+        if (summaryConfig.always_simple) {
+          effectiveComplexity = {
+            ...complexity,
+            level: IntelligentSummary.SessionComplexity.Simple,
+            score: 0,
+          }
+        }
+        const smartPrompt = yield* summary.buildSmartPrompt(
+          selected.head,
+          effectiveComplexity,
+          budget,
+        )
+        prompt = [smartPrompt, ...compacting.context].join("\n\n")
+      }
       const msgs = structuredClone(selected.head)
       yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
       const modelMessages = yield* MessageV2.toModelMessagesEffect(msgs, model, { stripMedia: true })
@@ -517,6 +545,8 @@ export const defaultLayer = Layer.suspend(() =>
     Layer.provide(Plugin.defaultLayer),
     Layer.provide(Bus.layer),
     Layer.provide(Config.defaultLayer),
+    Layer.provide(IntelligentSummary.defaultLayer),
+    Layer.provide(ConfigSummary.defaultLayer),
   ),
 )
 

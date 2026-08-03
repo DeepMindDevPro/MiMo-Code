@@ -97,6 +97,23 @@ export type ActorEntry = {
   time_updated: number
   turn_count: number
   last_turn_time: number | null
+  coordinator_report?: CoordinatorReportData
+}
+
+export type CoordinatorReportData = {
+  isValid: boolean
+  isParallel: boolean
+  qualityScore: number
+  spawnCount: number
+  parallelSpawns: number
+  serialSpawns: number
+  violations: Array<{
+    type: string
+    message: string
+    severity: string
+    suggestedFix?: string
+  }>
+  recommendations: string[]
 }
 
 function actorStatusFromEvent(
@@ -148,6 +165,9 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       session: Session[]
       session_status: {
         [sessionID: string]: SessionStatus
+      }
+      pending_input: {
+        [sessionID: string]: string | undefined
       }
       session_goal: {
         [sessionID: string]: SessionGoal
@@ -212,6 +232,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       provider_default: {},
       session: [],
       session_status: {},
+      pending_input: {},
       session_goal: {},
       session_diff: {},
       session_cwd: {},
@@ -404,7 +425,11 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
         }
 
         case "session.status": {
-          setStore("session_status", event.properties.sessionID, event.properties.status)
+          const sid = event.properties.sessionID
+          setStore("session_status", sid, event.properties.status)
+          if (event.properties.status.type === "running") {
+            setStore("pending_input", sid, undefined)
+          }
           break
         }
 
@@ -559,6 +584,18 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           break
         }
 
+        case "session.error": {
+          const sid = event.properties.sessionID
+          const error = event.properties.error as { name?: string; message?: string } | null
+          if (!sid || error?.name === "MessageAbortedError") break
+          setStore("session_status", sid, {
+            type: "error",
+            message: error?.message ?? "Unknown error",
+            retryable: true,
+          })
+          break
+        }
+
         case "tui.instructions.loaded": {
           setStore("instructions", reconcile(event.properties.files))
           break
@@ -637,6 +674,34 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
         case "workflow.finished": {
           if (!store.workflow[event.properties.runID]) break
           setStore("workflow", event.properties.runID, "status", event.properties.status)
+          break
+        }
+
+        case "coordinator.report_generated": {
+          const sid = event.properties.sessionID
+          const list = store.actor[sid] ?? []
+          const coordinatorEntry = list.find(
+            (a) => a.actor_id === event.properties.coordinatorActorID,
+          )
+          if (coordinatorEntry) {
+            setStore("actor", sid, list.indexOf(coordinatorEntry), {
+              coordinator_report: {
+                isValid: event.properties.isValidCoordination,
+                isParallel: event.properties.isParallel,
+                qualityScore: event.properties.qualityScore,
+                spawnCount: event.properties.metrics.spawn_count,
+                parallelSpawns: event.properties.metrics.parallel_spawns,
+                serialSpawns: event.properties.metrics.serial_spawns,
+                violations: event.properties.violations.map((v) => ({
+                  type: v.type,
+                  message: v.message,
+                  severity: v.severity,
+                  suggestedFix: v.suggested_fix,
+                })),
+                recommendations: event.properties.recommendations,
+              },
+            })
+          }
           break
         }
       }

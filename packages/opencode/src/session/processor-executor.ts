@@ -35,6 +35,7 @@ export function executeToolParallel(
   tools: Record<string, { execute?: Function }>,
   options: ParallelExecuteOptions,
   abortSignal: AbortSignal,
+  messages?: any[],
 ): Effect.Effect<ParallelExecuteResult[]> {
   const { maxConcurrency, timeoutMs } = options
 
@@ -46,7 +47,7 @@ export function executeToolParallel(
 
       const batchResults = yield* Effect.all(
         batch.map((call) =>
-          executeSingle(call, tools, timeoutMs, abortSignal),
+          executeSingle(call, tools, timeoutMs, abortSignal, messages),
         ),
         { concurrency: "unbounded" },
       )
@@ -63,6 +64,7 @@ function executeSingle(
   tools: Record<string, { execute?: Function }>,
   timeoutMs: number,
   abortSignal: AbortSignal,
+  messages?: any[],
 ): Effect.Effect<ParallelExecuteResult> {
   const startTime = Date.now()
 
@@ -82,6 +84,7 @@ function executeSingle(
       try: () =>
         tool.execute!(call.input, {
           toolCallId: call.toolCallId,
+          messages: messages ?? [],
           abortSignal,
         }),
       catch: (e) => e,

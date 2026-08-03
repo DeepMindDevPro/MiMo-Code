@@ -394,6 +394,20 @@ export function Prompt(props: PromptProps) {
     }, 0)
   })
 
+  event.on(TuiEvent.SessionRetry.type, async (evt) => {
+    if (!props.sessionID || evt.properties.sessionID !== props.sessionID) return
+    if (status().type !== "idle") return
+    const text = evt.properties.input
+    if (!text) return
+    input.setText(text)
+    setStore("prompt", "input", text)
+    setStore("prompt", "parts", [])
+    input.cursorOffset = text.length
+    sync.set("session_status", props.sessionID, { type: "idle" })
+    await new Promise((r) => setTimeout(r, 0))
+    void submit()
+  })
+
   createEffect(() => {
     if (props.disabled) input.cursorColor = theme.backgroundElement
     if (!props.disabled) input.cursorColor = theme.text
@@ -1161,6 +1175,7 @@ export function Prompt(props: PromptProps) {
           })),
       })
     } else {
+      sync.set("pending_input", sessionID, inputText)
       sdk.client.session
         .promptAsync({
           sessionID,

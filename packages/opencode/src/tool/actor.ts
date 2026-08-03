@@ -31,7 +31,7 @@ const id = "actor"
 const MODEL_PARAM_DESCRIPTION =
   "(optional) Model for this subagent: a model group name (e.g. ultra/standard/lite) or a literal provider/model (e.g. mimo-v2.5-pro). Overrides the agent's configured model; defaults to the agent's model, else the parent's. If no model_groups are configured, the tier names resolve to the default model."
 
-const KNOWN_ACTOR_VERBS = ["run", "spawn", "status", "wait", "cancel", "send"]
+const KNOWN_ACTOR_VERBS = ["run", "spawn", "status", "wait", "cancel", "send", "synthesize"]
 
 function levenshteinActor(a: string, b: string): number {
   const m = a.length, n = b.length
@@ -65,6 +65,7 @@ type ActorShellArgs =
   | { operation: { action: "wait"; actor_id: string; timeout_ms?: number } }
   | { operation: { action: "cancel"; actor_id: string } }
   | { operation: { action: "send"; to_actor_id: string; content: string; to_session_id?: string; type?: string } }
+  | { operation: { action: "synthesize"; actor_ids: string[]; include_partial?: boolean } }
 
 function actorArityError(verb: string, expected: string, args: string[], line: number) {
   return Effect.fail({
@@ -444,6 +445,18 @@ export const ActorTool = Tool.define(
           ),
       })
 
+      const synthesizeSchema = z.strictObject({
+        action: z.literal("synthesize"),
+        actor_ids: z
+          .array(z.string().min(1))
+          .min(1)
+          .describe("List of actor IDs whose results to synthesize. Include all parallel subagent IDs used in the task."),
+        include_partial: z
+          .boolean()
+          .optional()
+          .describe("(optional) Include results from actors that are not yet completed (pending/running). Default false."),
+      })
+
       const parameters = z.strictObject({
         // .meta({ type: "object" }) is REQUIRED — without it the emitted JSON
         // schema's `operation` node has only `anyOf`, no `type`, and some models
@@ -460,6 +473,7 @@ export const ActorTool = Tool.define(
             waitSchema,
             cancelSchema,
             sendSchema,
+            synthesizeSchema,
           ])
           .meta({ type: "object" }),
       })
@@ -613,6 +627,91 @@ export const ActorTool = Tool.define(
             title: `Actor cancel: cancelled`,
             output: JSON.stringify(snapshot),
             metadata: { actor_id: entry.actorID, status: "cancelled" } as Record<string, any>,
+          }
+        }
+
+        // op.action === "synthesize" — collect and merge results from multiple actors
+        if (op.action === "synthesize") {
+          const results: Array<{
+            actor_id: string
+            status: string
+            outcome: string
+            error?: string
+            turnCount: number
+            duration_ms?: number
+          }> = []
+          for (const actorId of op.actor_ids) {
+            const found = yield* findActor(actorId)
+            if (!found) {
+              results.push({
+                actor_id: actorId,
+                status: "unknown",
+                outcome: "(not found)",
+                turnCount: 0,
+              })
+              continue
+            }
+            const entry = found.entry
+            const duration = entry.time.completed ? entry.time.completed - entry.time.created : undefined
+            if (entry.status === "idle") {
+              const outcome = entry.lastOutcome ?? "unknown"
+              results.push({
+                actor_id: actorId,
+                status: outcome,
+                outcome: entry.lastError ?? "(completed)",
+                turnCount: entry.turnCount,
+                ...(duration !== undefined ? { duration_ms: duration } : {}),
+                ...(outcome === "failure" ? { error: entry.lastError ?? "unknown error" } : {}),
+              })
+            } else if (entry.status === "running" || entry.status === "pending") {
+              results.push({
+                actor_id: actorId,
+                status: entry.status,
+                outcome: "(in progress)",
+                turnCount: entry.turnCount,
+                ...(duration !== undefined ? { duration_ms: duration } : {}),
+              })
+            } else {
+              results.push({
+                actor_id: actorId,
+                status: "cancelled",
+                outcome: entry.lastError ?? "(cancelled)",
+                turnCount: entry.turnCount,
+              })
+            }
+          }
+
+          const synthesizedLines: string[] = [
+            `## Synthesized Results (${results.length} actors)`,
+            "",
+          ]
+          let successCount = 0
+          let failureCount = 0
+          for (const r of results) {
+            const icon = r.status === "success" ? "✓" : r.status === "failure" ? "✗" : r.status === "running" || r.status === "pending" ? "⏳" : "?"
+            synthesizedLines.push(`### ${icon} ${r.actor_id} [${r.status}]`)
+            if (r.turnCount > 0) synthesizedLines.push(`- Turns: ${r.turnCount}`)
+            if (r.duration_ms !== undefined) synthesizedLines.push(`- Duration: ${(r.duration_ms / 1000).toFixed(1)}s`)
+            if (r.outcome !== "(in progress)" && r.outcome !== "(not found)") {
+              synthesizedLines.push(`- Outcome: ${r.outcome}`)
+            }
+            if (r.error) synthesizedLines.push(`- Error: ${r.error}`)
+            synthesizedLines.push("")
+            if (r.status === "success") successCount++
+            else if (r.status === "failure") failureCount++
+          }
+          synthesizedLines.push(
+            `**Summary**: ${successCount} succeeded, ${failureCount} failed, ${results.length - successCount - failureCount} pending/unknown`,
+          )
+          return {
+            title: `Synthesize: ${results.length} actors`,
+            output: synthesizedLines.join("\n"),
+            metadata: {
+              actor_count: results.length,
+              success_count: successCount,
+              failure_count: failureCount,
+              results,
+            } as Record<string, any>,
           }
         }
 

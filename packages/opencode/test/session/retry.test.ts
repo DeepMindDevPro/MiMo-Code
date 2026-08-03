@@ -30,17 +30,33 @@ describe("session.retry.delay", () => {
   test("caps delay at 30 seconds when headers missing", () => {
     const error = apiError()
     const delays = Array.from({ length: 10 }, (_, index) => SessionRetry.delay(index + 1, error))
-    expect(delays).toStrictEqual([2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000, 30000, 30000])
+    // With jitter ±10%, values should be in range [base * 0.9, base * 1.1] capped at 30000
+    const expected = [
+      [1800, 2200],      // 2000
+      [3600, 4400],      // 4000
+      [7200, 8800],      // 8000
+      [14400, 17600],    // 16000
+      [27000, 30000],    // 30000 (capped)
+      [27000, 30000],    // 30000 (capped)
+      [27000, 30000],    // 30000 (capped)
+      [27000, 30000],    // 30000 (capped)
+      [27000, 30000],    // 30000 (capped)
+      [27000, 30000],    // 30000 (capped)
+    ]
+    for (let i = 0; i < 10; i++) {
+      expect(delays[i]).toBeGreaterThanOrEqual(expected[i][0])
+      expect(delays[i]).toBeLessThanOrEqual(expected[i][1])
+    }
   })
 
   test("prefers retry-after-ms when shorter than exponential", () => {
     const error = apiError({ "retry-after-ms": "1500" })
-    expect(SessionRetry.delay(4, error)).toBe(1500)
+    expect(SessionRetry.delay(4, error)).toBe(1500) // retry-after not capped by max
   })
 
   test("uses retry-after seconds when reasonable", () => {
     const error = apiError({ "retry-after": "30" })
-    expect(SessionRetry.delay(3, error)).toBe(30000)
+    expect(SessionRetry.delay(3, error)).toBe(30000) // retry-after not capped by max
   })
 
   test("accepts http-date retry-after values", () => {
@@ -53,31 +69,45 @@ describe("session.retry.delay", () => {
 
   test("ignores invalid retry hints", () => {
     const error = apiError({ "retry-after": "not-a-number" })
-    expect(SessionRetry.delay(1, error)).toBe(2000)
+    // Falls back to exponential backoff with jitter
+    const d = SessionRetry.delay(1, error)
+    expect(d).toBeGreaterThanOrEqual(1800) // 2000 * 0.9
+    expect(d).toBeLessThanOrEqual(2200)    // 2000 * 1.1
   })
 
   test("ignores malformed date retry hints", () => {
     const error = apiError({ "retry-after": "Invalid Date String" })
-    expect(SessionRetry.delay(1, error)).toBe(2000)
+    const d = SessionRetry.delay(1, error)
+    expect(d).toBeGreaterThanOrEqual(1800)
+    expect(d).toBeLessThanOrEqual(2200)
   })
 
   test("ignores past date retry hints", () => {
     const pastDate = new Date(Date.now() - 5000).toUTCString()
     const error = apiError({ "retry-after": pastDate })
-    expect(SessionRetry.delay(1, error)).toBe(2000)
+    const d = SessionRetry.delay(1, error)
+    expect(d).toBeGreaterThanOrEqual(1800)
+    expect(d).toBeLessThanOrEqual(2200)
   })
 
-  test("uses retry-after values even when exceeding 10 minutes with headers", () => {
+  test("caps retry-after values at 2 minutes to prevent excessive waits", () => {
     const error = apiError({ "retry-after": "50" })
+    // 50 seconds = 50000ms, capped at RETRY_MAX_DELAY_RETRY_AFTER (120000)
     expect(SessionRetry.delay(1, error)).toBe(50000)
 
     const longError = apiError({ "retry-after-ms": "700000" })
-    expect(SessionRetry.delay(1, longError)).toBe(700000)
+    // 700000ms exceeds 120000 cap
+    expect(SessionRetry.delay(1, longError)).toBe(120000)
   })
 
-  test("caps oversized header delays to the runtime timer limit", () => {
+  test("caps oversized header delays to 2 minutes", () => {
     const error = apiError({ "retry-after-ms": "999999999999" })
-    expect(SessionRetry.delay(1, error)).toBe(SessionRetry.RETRY_MAX_DELAY)
+    expect(SessionRetry.delay(1, error)).toBe(120000) // RETRY_MAX_DELAY_RETRY_AFTER
+  })
+
+  test("caps oversized header delays to 2 minutes", () => {
+    const error = apiError({ "retry-after-ms": "999999999999" })
+    expect(SessionRetry.delay(1, error)).toBe(120000) // RETRY_MAX_DELAY_RETRY_AFTER
   })
 
   test("policy updates retry status and increments attempts", async () => {

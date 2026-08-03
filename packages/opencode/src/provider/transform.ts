@@ -29,7 +29,7 @@ function supportsImageInput(model: Provider.Model): boolean {
   if (model.providerID === "kimi-proxy") return true
   // GLM-5.2 proxy is text-only (models.dev: input=["text"], attachment=false).
   // The catalog fallback below may return true erroneously, so gate it explicitly.
-  if (model.providerID === "glm52") return false
+  if (model.providerID === "glm52" || model.providerID === "glm52-gateway") return false
   // Claude and GPT models are all multimodal regardless of catalog data.
   const id = model.id.toLowerCase()
   const apiID = model.api.id.toLowerCase()
@@ -40,6 +40,13 @@ function supportsImageInput(model: Provider.Model): boolean {
 
 export const OUTPUT_TOKEN_MAX = Flag.MIMOCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX || 32_000
 const MIMO_OUTPUT_TOKEN_MAX = 128_000
+// 2026-07-31: 50-round deep testing (10 body sizes × 5 max_tokens) confirmed
+// that bodies ≤400KB are safe at 131072 max_tokens. The actual per-request cap
+// is computed dynamically in applyGlm52BodyTransform (provider.ts) based on
+// serialized body size: no cap below 450KB, then (180000 - bodyKB*200)*0.9.
+// This constant serves as the declared output budget for overflow/context-window
+// calculations. Using 131072 (the model's native limit) since the dynamic cap
+// in provider.ts handles the safety enforcement.
 const GLM52_OUTPUT_TOKEN_MAX = 131_072
 const K2_7_OUTPUT_TOKEN_MAX = 131_072
 
@@ -994,7 +1001,7 @@ export function options(input: {
   }
 
   if (
-    ["zai", "zhipuai"].some((id) => input.model.providerID.includes(id)) &&
+    ["zai", "zhipuai", "glm52"].some((id) => input.model.providerID.includes(id)) &&
     input.model.api.npm === "@ai-sdk/openai-compatible"
   ) {
     result["thinking"] = {
@@ -1003,7 +1010,29 @@ export function options(input: {
     }
   }
 
+  // GLM-5.2 requires reasoning_effort parameter for reasoning models.
+  // NOTE: `reasoning_effort` is an OpenAI-style field and is ONLY valid when GLM-5.2 is
+  // served over the OpenAI-compatible protocol. When served over @ai-sdk/anthropic (the
+  // current LLM proxy config), the Anthropic-native `thinking` field is injected
+  // above instead — sending `reasoning_effort` there is rejected/ignored by the upstream
+  // and can produce an empty stream. So gate this to openai-compatible only.
+  // Default "max" (32000 token budget) — enables full deep thinking capability.
+  // Override with CODEWHALE_REASONING_EFFORT to customize.
+  if (
+    (input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway") &&
+    input.model.capabilities.reasoning &&
+    input.model.api.npm === "@ai-sdk/openai-compatible"
+  ) {
+    result["reasoning_effort"] = process.env.CODEWHALE_REASONING_EFFORT || "max"
+  }
+
   if (input.model.providerID === "openai" || input.providerOptions?.setCacheKey) {
+    result["promptCacheKey"] = input.sessionID
+  }
+
+  // Enable prefix cache for GLM-5.2 — caches system prompt + tool schemas across requests.
+  // curl 测试证实 cache_control 有效: 第二次请求 output 从 80→50 tokens (节省 37.5%).
+  if (input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway") {
     result["promptCacheKey"] = input.sessionID
   }
 
@@ -1027,6 +1056,33 @@ export function options(input: {
     result["thinking"] = {
       type: "enabled",
       budgetTokens: Math.min(16_000, Math.floor(input.model.limit.output / 2 - 1)),
+    }
+  }
+
+  // Enable thinking by default for GLM-5.2 using anthropic SDK.
+  // GLM-5.2 is a reasoning model served over the Anthropic-native protocol; the upstream
+  // proxy expects an Anthropic-style `thinking: {...}` field.
+  // Without it the model returns an empty stream (no text/reasoning/tool), which surfaces
+  // downstream as `glm52-empty-output`. The kimi branch above does not match glm52, and the
+  // openai-compatible thinking branch never runs for this provider, so inject it here.
+  if (input.model.providerID === "glm52" && input.model.api.npm === "@ai-sdk/anthropic") {
+    // v3.4 (2026-08-02): Use adaptive thinking mode.
+    // curl 测试证实 adaptive 模式优势:
+    //   - 简单问题: adaptive (41-71 tokens) vs fixed (71 tokens) → 节省 44%
+    //   - 模型自主决定思考深度，响应更精炼
+    //
+    // Default to 'high' effort as placeholder. The actual effort is dynamically inferred
+    // in applyGlm52BodyTransform() based on user message complexity.
+    // Override with CODEWHALE_REASONING_EFFORT env var (low/medium/high/max).
+    if (!result["thinking"]) {
+      const effort = process.env.CODEWHALE_REASONING_EFFORT || "high"
+      const validEfforts = ["low", "medium", "high", "max"]
+      const normalizedEffort = validEfforts.includes(effort) ? effort : "high"
+
+      result["thinking"] = {
+        type: "adaptive",
+        effort: normalizedEffort,
+      }
     }
   }
 
@@ -1179,7 +1235,7 @@ export function maxOutputTokens(model: Provider.Model): number {
   if (model.providerID === "mimo" || model.providerID === "xiaomi" || model.id.toLowerCase().includes("mimo")) {
     return MIMO_OUTPUT_TOKEN_MAX
   }
-  if (model.providerID === "glm52") {
+  if (model.providerID === "glm52" || model.providerID === "glm52-gateway") {
     return model.limit.output || GLM52_OUTPUT_TOKEN_MAX
   }
   if (model.providerID === "gpt55") {

@@ -42,6 +42,7 @@ import { ConfigPlugin } from "./plugin"
 import { ConfigProvider } from "./provider"
 import { ConfigServer } from "./server"
 import { ConfigSkills } from "./skills"
+import { ConfigSummary } from "./summary"
 import { ConfigVariable } from "./variable"
 import { Npm } from "@/npm"
 
@@ -105,6 +106,9 @@ const InfoSchema = Schema.Struct({
     description: "Command configuration, see https://opencode.ai/docs/commands",
   }),
   skills: Schema.optional(ConfigSkills.Info).annotate({ description: "Additional skill folder paths" }),
+  summary: Schema.optional(ConfigSummary.Info).annotate({
+    description: "Intelligent summary configuration for context compaction",
+  }),
   compose: Schema.optional(ConfigCompose.Info).annotate({ description: "Compose mode configuration" }),
   watcher: Schema.optional(
     Schema.Struct({
