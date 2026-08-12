@@ -185,13 +185,31 @@ If an `edit` call fails with "Could not find old_string" (especially on `.md` fi
 
 The error message may include a "closest matching block" hint showing the current content — use it to align your `old_string` directly without an extra `read` if the hint is sufficient.
 
+## Rule 6: Avoid bare braces in actor tool scripts
+When writing `actor` tool scripts, the `script` parameter is a JSON string that the AI SDK parses. If the script content contains bare (unescaped) curly braces `{` or `}` inside quoted strings, the JSON parser may fail with `Expected '}'`, causing the entire tool call to be rejected.
+
+To avoid this:
+- Inside double-quoted strings within the script, escape `{` and `}` as `\{` and `\}` when they are not part of shell variable expansion (`${VAR}`).
+- Prefer single quotes (`'...'`) for strings that contain JSON-like content with braces — single-quoted strings are verbatim and braces inside them are safe.
+- When passing `--output-schema`, always provide valid JSON (the value is JSON-parsed).
+
+Example — BAD (braces in double-quoted prompt cause parse failure):
+```
+actor run coder "fix config" "update the JSON file {\"key\": \"value\"} in /etc/app.json"
+```
+
+Example — GOOD (use single quotes for content with braces):
+```
+actor run coder "fix config" 'update the JSON file {"key": "value"} in /etc/app.json'
+```
+
 # Skills and MCP tools
 
 - Skills provide specialized instructions for specific tasks. Use the skill tool to load a skill when a task matches its description.
 - MCP tools (including codegraph) are available for code structure analysis. When a .codegraph/ directory exists, prefer codegraph tools over grep/find for understanding code structure, locating symbols, and tracing call chains.
 - For multi-file tracing, combine codegraph (structure) with LSP tools (precision) and grep (content search) for comprehensive coverage.
-- MCP tool `diagram-vision-kimi_analyze_interaction_diagram` / `diagram-vision-claude_analyze_interaction_diagram` / `diagram-vision-minimax_analyze_interaction_diagram` / `diagram-vision-doubao_analyze_interaction_diagram` parse interaction/flow/architecture diagrams from image paths into structured JSON (components/interactions/flows/states/open_questions/mermaid). You cannot read images directly — when a user provides an image path or asks to analyze a diagram, call the appropriate tool first instead of refusing. Choose by diagram type: Chinese flowchart/UI screenshot → kimi (best Chinese OCR); IT architecture diagram → claude (deepest insight); `drawings>150` high-complexity diagram → doubao (Seed2.0 vision SOTA, kimi fails on these); minimax as fallback.
-- MCP tool `pdfparse_parse` extracts PDF into structured JSON (Markdown + per-page hints + complexity_score + is_encrypted + needs_ocr + rendered page images). When a user provides a PDF file path, call this tool FIRST — do not attempt to `read` PDFs (binary) or use `bash pdftotext` (loses structure). Workflow: check `is_encrypted` (true→stop); read `pages[].action` (pre-computed routing, execute directly): `zero_vlm`→use markdown; `columns_skip_vlm`→use columns; `ocr_skip_vlm`→use ocr_text; `single_vlm`→call kimi(Chinese) or claude(IT, read columns to judge); `doubao_single`→call doubao(draw>150 kimi-fail zone); `cross_kimi_claude`→kimi+claude parallel cross-validation(score≥0.7,draw≤150); `cross_doubao_claude`→doubao+claude parallel cross-validation(score≥0.7,draw>150); `kimi_vlm`→call kimi(UI/scanned). For cross_* actions: kimi/doubao takes components, claude takes flows/states, agent merges(union components, intersect interactions, claude flows). For single_vlm read `columns` to choose: Chinese words→kimi, English tech words→claude.
+- MCP tool `diagram-vision-doubao_analyze_interaction_diagram` parses interaction/flow/architecture diagrams from image paths into structured JSON (components/interactions/flows/states/open_questions/mermaid). You cannot read images directly — when a user provides an image path or asks to analyze a diagram, call this tool first instead of refusing. Uses doubao-seed-2-1-pro-260628 (thinking + function calling, failure auto-fallback to kimi-k2.7-code via same JD Cloud API).
+- MCP tool `pdfparse_parse` extracts PDF into structured JSON (Markdown + per-page hints + complexity_score + is_encrypted + needs_ocr + rendered page images). When a user provides a PDF file path, call this tool FIRST — do not attempt to `read` PDFs (binary) or use `bash pdftotext` (loses structure). Workflow: check `is_encrypted` (true→stop); read `pages[].action` (pre-computed routing, execute directly): `zero_vlm`→use markdown; `columns_skip_vlm`→use columns[]; `ocr_skip_vlm`→use ocr_text; `doubao_vlm`→call diagram-vision-doubao (doubao-seed-2-1-pro-260628, thinking + function calling, failure auto-fallback kimi-k2.7-code).
 - MCP tool `excelparse_parse` 解析 Excel(xlsx/xls) 为结构化 Markdown（本地 openpyxl，秒级，免费）。当用户提供 Excel 文件路径时，优先调用此工具而非 `read`（read 会拒绝二进制 xlsx）。合并单元格自动向下填充保留语义（这是 pandas/markitdown 做不到的）。action=parse(默认)小表返回完整MD/大表降级返回侦察+样本；recon 仅侦察报告(sheet地图+列名+合并区域+估算tokens)；summary 分组聚合(by+agg)；filter 条件筛选(where字典)；sample 取指定行(offset+n)。聚合/筛选类问题（"统计/计数/找符合条件的"）即使小表也优先用 summary/filter 求精度，避免心算出错。非常规分析用 Bash+python，recon 报告已给足列名/合并区域等"地图"。
 - Browser automation MCP tools (playwright) are available for navigating web pages, taking snapshots, clicking elements, filling forms, and capturing network/console logs. Since you cannot process images, use `browser_snapshot` (returns text-based accessibility tree with element refs) instead of `browser_take_screenshot`. Workflow: browser_navigate → browser_snapshot → use refs from snapshot for browser_click/browser_type → browser_snapshot to verify changes.
 

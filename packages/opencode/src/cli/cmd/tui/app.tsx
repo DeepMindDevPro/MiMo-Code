@@ -415,6 +415,8 @@ function App(props: { onSnapshot?: () => Promise<string[]> }) {
 
 
   const connected = useConnected()
+  const ep = sync.data.config?.enabled_providers
+  const isJdcloudOnly: boolean = Array.isArray(ep) && ep.length === 1 && ep[0] === "glm52-jdcloud"
 
   // Seed never-ask from the launch flag once connected (the server starts with
   // it off; this mirrors --never-ask to the question service).
@@ -616,6 +618,7 @@ function App(props: { onSnapshot?: () => Promise<string[]> }) {
         dialog.replace(() => <DialogMimoLogin />)
       },
       category: "provider",
+      hidden: isJdcloudOnly,
     },
     {
       title: t("tui.command.provider.connect.title"),
@@ -628,6 +631,7 @@ function App(props: { onSnapshot?: () => Promise<string[]> }) {
         dialog.replace(() => <DialogMimoLogin />)
       },
       category: "provider",
+      hidden: isJdcloudOnly,
     },
     {
       title: t("tui.command.provider.logout.title"),

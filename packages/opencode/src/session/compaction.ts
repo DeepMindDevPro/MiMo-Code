@@ -106,8 +106,6 @@ export const layer: Layer.Layer<
   | Plugin.Service
   | SessionProcessor.Service
   | Provider.Service
-  | IntelligentSummary.Service
-  | ConfigSummary.Service
 > = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -534,6 +532,9 @@ export const layer: Layer.Layer<
       create,
     })
   }),
+).pipe(
+  Layer.provide(IntelligentSummary.defaultLayer),
+  Layer.provide(ConfigSummary.defaultLayer),
 )
 
 export const defaultLayer = Layer.suspend(() =>

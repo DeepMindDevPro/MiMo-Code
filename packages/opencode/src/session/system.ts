@@ -34,7 +34,7 @@ export function provider(model: Provider.Model) {
   if (model.api.id.toLowerCase().includes("trinity")) return [PROMPT_TRINITY]
   if (model.api.id.toLowerCase().includes("k2.7")) return [PROMPT_KIMI_K27_CODE]
   if (model.api.id.toLowerCase().includes("kimi")) return [PROMPT_KIMI]
-  if (model.providerID === "glm52" || model.providerID === "glm52-gateway" || model.api.id.toLowerCase().includes("glm")) return [PROMPT_GLM52]
+  if (model.providerID === "glm52" || model.providerID === "glm52-gateway" || model.providerID === "glm52-jdcloud" || model.api.id.toLowerCase().includes("glm")) return [PROMPT_GLM52]
   return [PROMPT_DEFAULT]
 }
 

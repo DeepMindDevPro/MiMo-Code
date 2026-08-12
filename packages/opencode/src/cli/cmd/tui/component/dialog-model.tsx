@@ -40,6 +40,11 @@ export function DialogModel(props: { providerID?: string }) {
   const modelName = (providerID: string, modelID: string) =>
     modelID === "mimo-auto" ? t("tui.model.mimo_auto.name") : Model.name(sync.data.provider, providerID, modelID)
 
+  const isJdcloudOnly = createMemo(() => {
+    const ep = sync.data.config?.enabled_providers
+    return Array.isArray(ep) && ep.length === 1 && ep[0] === "glm52-jdcloud"
+  })
+
   const showExtra = createMemo(() => connected() && !props.providerID)
 
   const options = createMemo(() => {
@@ -194,6 +199,7 @@ export function DialogModel(props: { providerID?: string }) {
         )
         if (provider.source !== "config") return models
         if (props.providerID && props.providerID !== provider.id) return models
+        if (isJdcloudOnly()) return models
         return [
           ...models,
           {
@@ -211,7 +217,7 @@ export function DialogModel(props: { providerID?: string }) {
       }),
     )
 
-    const popularProviders = !connected()
+    const popularProviders = !connected() && !isJdcloudOnly()
       ? pipe(
           providers(),
           map((option) => ({
@@ -262,13 +268,17 @@ export function DialogModel(props: { providerID?: string }) {
     <DialogSelect<ReturnType<typeof options>[number]["value"]>
       options={options()}
       keybind={[
-        {
-          keybind: keybind.all.model_provider_list?.[0],
-          title: "Connect provider",
-          onTrigger() {
-            dialog.replace(() => <DialogMimoLogin />)
-          },
-        },
+        ...(isJdcloudOnly()
+          ? []
+          : [
+              {
+                keybind: keybind.all.model_provider_list?.[0],
+                title: "Connect provider",
+                onTrigger() {
+                  dialog.replace(() => <DialogMimoLogin />)
+                },
+              },
+            ]),
         {
           keybind: keybind.all.model_favorite_toggle?.[0],
           title: "Favorite",

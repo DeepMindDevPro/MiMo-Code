@@ -22,10 +22,11 @@ function createModel(opts: {
   input?: number
   cost?: Provider.Model["cost"]
   npm?: string
+  providerID?: string
 }): Provider.Model {
   return {
     id: "test-model",
-    providerID: "test",
+    providerID: opts.providerID ?? "test",
     name: "Test",
     limit: {
       context: opts.context,
@@ -45,6 +46,39 @@ function createModel(opts: {
     options: {},
   } as Provider.Model
 }
+
+describe("dynamic outputReserve (gpt55 + limit.input set)", () => {
+  test("reclaims input headroom when recent output is small", () => {
+    const model = createModel({ providerID: "gpt55", context: 1_050_000, input: 922_000, output: 128_000 })
+    const cfg = mockCfg({ reserved: 32_000 })
+    const noRecent = usable({ cfg, model })
+    const shortOutput = usable({ cfg, model, recentOutput: 5_000 })
+    expect(noRecent).toBe(922_000 - 128_000 - 32_000)
+    expect(shortOutput).toBe(922_000 - 20_000 - 32_000)
+    expect(shortOutput - noRecent).toBe(108_000)
+  })
+
+  test("keeps full reserve when recent output is large", () => {
+    const model = createModel({ providerID: "gpt55", context: 1_050_000, input: 922_000, output: 128_000 })
+    const cfg = mockCfg({ reserved: 32_000 })
+    expect(usable({ cfg, model, recentOutput: 80_000 })).toBe(922_000 - 128_000 - 32_000)
+  })
+
+  test("falls back to full maxOutput reserve when recentOutput is undefined", () => {
+    const model = createModel({ providerID: "gpt55", context: 1_050_000, input: 922_000, output: 128_000 })
+    const cfg = mockCfg({ reserved: 32_000 })
+    expect(usable({ cfg, model })).toBe(922_000 - 128_000 - 32_000)
+  })
+
+  test("isOverflow threads tokens.output as recentOutput", () => {
+    const model = createModel({ providerID: "gpt55", context: 1_050_000, input: 922_000, output: 128_000 })
+    const cfg = mockCfg({ reserved: 32_000 })
+    const shortTokens = { input: 800_000, output: 5_000, cache: { read: 45_000, write: 0 } } as any
+    expect(isOverflow({ cfg, tokens: shortTokens, model })).toBe(false)
+    const largeTokens = { input: 800_000, output: 80_000, cache: { read: 45_000, write: 0 } } as any
+    expect(isOverflow({ cfg, tokens: largeTokens, model })).toBe(true)
+  })
+})
 
 describe("pressureLevel", () => {
   test("returns 0 when under 50%", () => {

@@ -19,6 +19,13 @@ function number(key: string) {
 
 const MIMOCODE_EXPERIMENTAL = truthy("MIMOCODE_EXPERIMENTAL")
 
+// Compliance guard: when enabled, only the glm52-jdcloud provider
+// (http://ai-api.jdcloud.com/v1) is allowed. All other providers are
+// hard-blocked at source level — config changes alone cannot bypass this.
+// Side effects: skips models.dev catalog fetch, skips env-based provider
+// auto-detection, and hard-filters the provider list to glm52-jdcloud only.
+const MIMOCODE_JDCLOUD_ONLY = truthy("MIMOCODE_JDCLOUD_ONLY")
+
 // Defaults to false. When enabled, mimocode runs in pure-mimo mode:
 //   — does NOT inherit Claude Code's settings (CLAUDE.md, ~/.claude/skills, etc.)
 //   — does NOT pick up provider API keys from environment variables
@@ -66,7 +73,7 @@ export const Flag = {
   MIMOCODE_DISABLE_LSP_DOWNLOAD: truthy("MIMOCODE_DISABLE_LSP_DOWNLOAD"),
   MIMOCODE_ENABLE_EXPERIMENTAL_MODELS: truthy("MIMOCODE_ENABLE_EXPERIMENTAL_MODELS"),
   MIMOCODE_DISABLE_AUTOCOMPACT: truthy("MIMOCODE_DISABLE_AUTOCOMPACT"),
-  MIMOCODE_DISABLE_MODELS_FETCH: truthy("MIMOCODE_DISABLE_MODELS_FETCH"),
+  MIMOCODE_DISABLE_MODELS_FETCH: MIMOCODE_JDCLOUD_ONLY || truthy("MIMOCODE_DISABLE_MODELS_FETCH"),
   MIMOCODE_DISABLE_MOUSE: truthy("MIMOCODE_DISABLE_MOUSE"),
   MIMOCODE_OUTPUT_LENGTH_CONTINUATION_LIMIT: number("MIMOCODE_OUTPUT_LENGTH_CONTINUATION_LIMIT") ?? 3,
   MIMOCODE_INVALID_OUTPUT_CONTINUATION_LIMIT: number("MIMOCODE_INVALID_OUTPUT_CONTINUATION_LIMIT") ?? 4,
@@ -85,7 +92,9 @@ export const Flag = {
   MIMOCODE_MAX_PROMPT_IMAGES: number("MIMOCODE_MAX_PROMPT_IMAGES"),
   MIMOCODE_MAX_PROMPT_IMAGE_SIZE: number("MIMOCODE_MAX_PROMPT_IMAGE_SIZE"),
   MIMOCODE_MIMO_ONLY,
-  MIMOCODE_DISABLE_PROVIDER_ENV: MIMOCODE_MIMO_ONLY || truthy("MIMOCODE_DISABLE_PROVIDER_ENV"),
+  MIMOCODE_JDCLOUD_ONLY,
+  MIMOCODE_DISABLE_PROVIDER_ENV:
+    MIMOCODE_JDCLOUD_ONLY || MIMOCODE_MIMO_ONLY || truthy("MIMOCODE_DISABLE_PROVIDER_ENV"),
   MIMOCODE_DISABLE_CLAUDE_CODE,
   get MIMOCODE_DISABLE_CLAUDE_CODE_MCP() {
     // MCP compatibility stays on in mimo-only mode so users can reuse Claude Code
@@ -137,6 +146,14 @@ export const Flag = {
   MIMOCODE_EXPERIMENTAL_MARKDOWN: !falsy("MIMOCODE_EXPERIMENTAL_MARKDOWN"),
   MIMOCODE_MODELS_URL: process.env["MIMOCODE_MODELS_URL"],
   MIMOCODE_MODELS_PATH: process.env["MIMOCODE_MODELS_PATH"],
+  // Token count above which long-context premium pricing applies.
+  // models.dev names the cost tier `context_over_200k` after GPT-4.1's 200K
+  // breakpoint, but OpenAI raised it to 272K for the GPT-5.x family
+  // (input $10 / output $45 per M tokens above 272K). The catalog field name
+  // is a historical misnomer; this is the threshold actually applied at
+  // cost-calculation time. Override for non-OpenAI gateways with a different
+  // tier boundary.
+  MIMOCODE_LONG_CONTEXT_THRESHOLD: number("MIMOCODE_LONG_CONTEXT_THRESHOLD") ?? 272_000,
   MIMOCODE_DISABLE_EMBEDDED_WEB_UI: truthy("MIMOCODE_DISABLE_EMBEDDED_WEB_UI"),
   MIMOCODE_DB: process.env["MIMOCODE_DB"],
 

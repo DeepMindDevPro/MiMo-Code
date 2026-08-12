@@ -3,12 +3,14 @@ import os from "os"
 import path from "path"
 import {
   DANGEROUS_BASH_PATTERNS,
+  CODE_EXEC_INTERPRETERS,
   DANGEROUS_FILES,
   isDangerousDirPath,
   isDangerousFilePath,
   isDangerousRemovalPath,
   isIrrecoverableTarget,
   hasShellInjection,
+  isDangerousGitSubcommand,
   getPathsForPermissionCheck,
   normalizeForComparison,
 } from "../../src/permission/path-safety"
@@ -111,12 +113,22 @@ test("normalizeForComparison - macOS private prefix", () => {
   expect(normalizeForComparison("/Users/me/repo")).toBe("/Users/me/repo")
 })
 
-test("DANGEROUS_BASH_PATTERNS - covers code exec + network", () => {
-  expect(DANGEROUS_BASH_PATTERNS).toContain("python")
-  expect(DANGEROUS_BASH_PATTERNS).toContain("node")
+test("DANGEROUS_BASH_PATTERNS - covers shell + network + privilege", () => {
+  expect(DANGEROUS_BASH_PATTERNS).toContain("bash")
   expect(DANGEROUS_BASH_PATTERNS).toContain("eval")
   expect(DANGEROUS_BASH_PATTERNS).toContain("sudo")
   expect(DANGEROUS_BASH_PATTERNS).toContain("curl")
+  expect(DANGEROUS_BASH_PATTERNS).toContain("wget")
+  // Interpreters are NOT in DANGEROUS_BASH_PATTERNS (moved to CODE_EXEC_INTERPRETERS)
+  expect(DANGEROUS_BASH_PATTERNS).not.toContain("python")
+  expect(DANGEROUS_BASH_PATTERNS).not.toContain("node")
+})
+
+test("CODE_EXEC_INTERPRETERS - covers script interpreters", () => {
+  expect(CODE_EXEC_INTERPRETERS).toContain("python")
+  expect(CODE_EXEC_INTERPRETERS).toContain("node")
+  expect(CODE_EXEC_INTERPRETERS).toContain("ruby")
+  expect(CODE_EXEC_INTERPRETERS).toContain("perl")
 })
 
 test("DANGEROUS_FILES - covers shell rc + mcp + git config", () => {
@@ -124,4 +136,73 @@ test("DANGEROUS_FILES - covers shell rc + mcp + git config", () => {
   expect(DANGEROUS_FILES).toContain(".mcp.json")
   expect(DANGEROUS_FILES).toContain(".gitconfig")
   expect(DANGEROUS_FILES).toContain(".zshrc")
+})
+
+// P1-1: isDangerousGitSubcommand — exact-token matching (no bare substring)
+
+test("isDangerousGitSubcommand - non-git commands are not flagged", () => {
+  expect(isDangerousGitSubcommand(["npm", "publish"])).toBe(false)
+  expect(isDangerousGitSubcommand(["ls"])).toBe(false)
+  expect(isDangerousGitSubcommand([])).toBe(false)
+})
+
+test("isDangerousGitSubcommand - safe git commands are not flagged", () => {
+  expect(isDangerousGitSubcommand(["git", "status"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "push"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "push", "origin", "main"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "add", "."])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "commit", "-m", "msg"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "reset"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "reset", "HEAD~1"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "branch"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "branch", "-d", "feature"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "branch", "--delete", "feature"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "clean", "-n"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "push", "--force-with-lease"])).toBe(false)
+})
+
+test("isDangerousGitSubcommand - force push is flagged", () => {
+  expect(isDangerousGitSubcommand(["git", "push", "--force"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "push", "--force", "origin", "main"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "push", "-f"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "push", "-f", "origin"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "push", "origin", "main", "--force"])).toBe(true)
+})
+
+test("isDangerousGitSubcommand - reset --hard is flagged", () => {
+  expect(isDangerousGitSubcommand(["git", "reset", "--hard"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "reset", "--hard", "HEAD~3"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "reset", "--soft", "HEAD~1"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "reset", "--mixed"])).toBe(false)
+})
+
+test("isDangerousGitSubcommand - clean -f / -fd is flagged", () => {
+  expect(isDangerousGitSubcommand(["git", "clean", "-f"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "clean", "--force"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "clean", "-fd"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "clean", "-df"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "clean", "-fxd"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "clean", "-n", "-d"])).toBe(false)
+})
+
+test("isDangerousGitSubcommand - branch -D (force delete) is flagged", () => {
+  expect(isDangerousGitSubcommand(["git", "branch", "-D", "feature"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "branch", "--delete", "--force", "feature"])).toBe(true)
+  // -d (merged-only) and --delete without --force are safe
+  expect(isDangerousGitSubcommand(["git", "branch", "-d", "feature"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "branch", "--delete", "feature"])).toBe(false)
+})
+
+test("isDangerousGitSubcommand - subcommand is case-insensitive, flags are case-sensitive", () => {
+  // subcommand case is lenient (git accepts e.g. git PUSH in some configs)
+  expect(isDangerousGitSubcommand(["git", "push", "--force"])).toBe(true)
+  // flags are case-SENSITIVE: -d (safe, merged-only) vs -D (force) differ
+  expect(isDangerousGitSubcommand(["git", "branch", "-D", "feature"])).toBe(true)
+  expect(isDangerousGitSubcommand(["git", "branch", "-d", "feature"])).toBe(false)
+})
+
+test("isDangerousGitSubcommand - no false positive on --no-force style flags", () => {
+  // substring matching would catch "--no-force" via "force"; exact-token does not
+  expect(isDangerousGitSubcommand(["git", "push", "--no-force"])).toBe(false)
+  expect(isDangerousGitSubcommand(["git", "config", "push.force", "true"])).toBe(false)
 })

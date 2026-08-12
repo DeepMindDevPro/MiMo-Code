@@ -871,7 +871,14 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   if (!verdict.unavailable) {
                     throw new Permission.DeniedError({ ruleset: [] })
                   }
-                  // unavailable + fail-open: fall through to ctx.ask below
+                  // P0-1: classifier unavailable (outage). failClosed (default true)
+                  // → deny, mirroring Tool.wrap so an unattended 8-hour run stays
+                  // safe on MCP tools too. failClosed=false → fall through to ctx.ask.
+                  // (Denial-limit fallback surfaces failClosed:false and still asks.)
+                  if (verdict.failClosed) {
+                    throw new Permission.DeniedError({ ruleset: [] })
+                  }
+                  // fail-open: fall through to ctx.ask below
                 }
               }
               yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })

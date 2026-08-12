@@ -36,7 +36,7 @@ const REFUSAL_PATTERN = /(不能|无法|拒绝|不予|不便|不想|不做|不�
 function isGLM52Model(lastUser: MessageV2.User): boolean {
   const providerID = lastUser.model?.providerID
   const modelID = lastUser.model?.modelID
-  return providerID === "glm52" || providerID === "glm52-gateway" || (modelID ? modelID.toLowerCase().includes("glm-5") : false)
+  return providerID === "glm52" || providerID === "glm52-gateway" || providerID === "glm52-jdcloud" || (modelID ? modelID.toLowerCase().includes("glm-5") : false)
 }
 
 /**

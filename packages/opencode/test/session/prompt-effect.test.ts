@@ -1,7 +1,7 @@
 import { NodeFileSystem } from "@effect/platform-node"
 import { FetchHttpClient } from "effect/unstable/http"
-import { afterEach, expect } from "bun:test"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { afterEach, describe, expect } from "bun:test"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Option } from "effect"
 import path from "path"
 import { Agent as AgentSvc } from "../../src/agent/agent"
 import { Bus } from "../../src/bus"
@@ -10,6 +10,9 @@ import { Config } from "../../src/config"
 import { LSP } from "../../src/lsp"
 import { MCP } from "../../src/mcp"
 import { Permission } from "../../src/permission"
+import { ClassifierService } from "../../src/permission/classifier"
+import { setPermissionMode } from "../../src/permission/mode"
+import { jsonSchema } from "ai"
 import { Plugin } from "../../src/plugin"
 import { Provider as ProviderSvc } from "../../src/provider"
 import { Env } from "../../src/env"
@@ -116,28 +119,27 @@ function errorTool(parts: MessageV2.Part[]) {
   return part?.state.status === "error" ? (part as ErrorToolPart) : undefined
 }
 
-const mcp = Layer.succeed(
-  MCP.Service,
-  MCP.Service.of({
-    status: () => Effect.succeed({}),
-    clients: () => Effect.succeed({}),
-    tools: () => Effect.succeed({}),
-    prompts: () => Effect.succeed({}),
-    resources: () => Effect.succeed({}),
-    add: () => Effect.succeed({ status: { status: "disabled" as const } }),
-    connect: () => Effect.void,
-    disconnect: () => Effect.void,
-    getPrompt: () => Effect.succeed(undefined),
-    readResource: () => Effect.succeed(undefined),
-    startAuth: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
-    authenticate: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
-    finishAuth: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
-    removeAuth: () => Effect.void,
-    supportsOAuth: () => Effect.succeed(false),
-    hasStoredTokens: () => Effect.succeed(false),
-    getAuthStatus: () => Effect.succeed("not_authenticated" as const),
-  }),
-)
+const mcpBase = {
+  status: () => Effect.succeed({}),
+  clients: () => Effect.succeed({}),
+  prompts: () => Effect.succeed({}),
+  resources: () => Effect.succeed({}),
+  add: () => Effect.succeed({ status: { status: "disabled" as const } }),
+  connect: () => Effect.void,
+  disconnect: () => Effect.void,
+  getPrompt: () => Effect.succeed(undefined),
+  readResource: () => Effect.succeed(undefined),
+  startAuth: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
+  authenticate: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
+  finishAuth: () => Effect.die("unexpected MCP auth in prompt-effect tests"),
+  removeAuth: () => Effect.void,
+  supportsOAuth: () => Effect.succeed(false),
+  hasStoredTokens: () => Effect.succeed(false),
+  getAuthStatus: () => Effect.succeed("not_authenticated" as const),
+}
+
+const makeMcp = (tools: Record<string, unknown> = {}) =>
+  Layer.succeed(MCP.Service, MCP.Service.of({ ...mcpBase, tools: () => Effect.succeed(tools) }))
 
 const lsp = Layer.succeed(
   LSP.Service,
@@ -162,7 +164,7 @@ const lsp = Layer.succeed(
 const status = SessionStatus.layer.pipe(Layer.provideMerge(Bus.layer))
 const run = SessionRunState.layer.pipe(Layer.provide(status))
 const infra = Layer.mergeAll(NodeFileSystem.layer, CrossSpawnSpawner.defaultLayer)
-function makeHttp() {
+function makeHttp(opts?: { mcpTools?: Record<string, unknown> }) {
   const taskRegistry = ActorRegistry.defaultLayer
   const deps = Layer.mergeAll(
     Session.defaultLayer,
@@ -176,7 +178,7 @@ function makeHttp() {
     Config.defaultLayer,
     ProviderSvc.defaultLayer,
     lsp,
-    mcp,
+    makeMcp(opts?.mcpTools),
     AppFileSystem.defaultLayer,
     status,
     taskRegistry,
@@ -1532,3 +1534,62 @@ it.live(
     ),
   30_000,
 )
+
+const mcpTestTool = {
+  execute: () => Promise.resolve({ type: "text" as const, text: "mcp ok" }),
+  inputSchema: jsonSchema({ type: "object", properties: {}, required: [] }),
+}
+
+const mcpIt = testEffect(makeHttp({ mcpTools: { mcp_test: mcpTestTool } }))
+
+describe("MCP Path C failClosed (P0-1)", () => {
+  mcpIt.live(
+    "ClassifierService mounted in runtime + MCP tools registered (P0-1: MCP Path C precondition)",
+    () =>
+      provideTmpdirServer(
+        Effect.fnUntraced(function* () {
+          const mcpSvc = yield* MCP.Service
+          const tools = yield* mcpSvc.tools()
+          expect(Object.keys(tools)).toContain("mcp_test")
+          const ctx = yield* Effect.context()
+          const classifier = Context.getOption(ctx, ClassifierService)
+          expect(Option.isSome(classifier)).toBe(true)
+        }),
+        { git: true, config: providerCfg },
+      ),
+    30_000,
+  )
+
+  mcpIt.live(
+    "MCP Path C failClosed=true denies MCP tool when classifier unavailable",
+    () =>
+      provideTmpdirServer(
+        Effect.fnUntraced(function* ({ llm, dir }) {
+          const prompt = yield* SessionPrompt.Service
+          const sessions = yield* Session.Service
+          const chat = yield* sessions.create({
+            title: "MCP failClosed",
+            permission: [{ permission: "*", pattern: "*", action: "allow" }],
+          })
+          setPermissionMode(chat.id, "auto")
+          yield* prompt.prompt({
+            sessionID: chat.id,
+            agent: "build",
+            noReply: true,
+            parts: [{ type: "text", text: "call mcp_test" }],
+          })
+          yield* llm.tool("mcp_test", {})
+          yield* llm.text("done")
+          yield* prompt.loop({ sessionID: chat.id })
+          const msgs = yield* MessageV2.filterCompactedEffect(chat.id)
+          const tool = msgs
+            .flatMap((m) => m.parts)
+            .find((p) => p.type === "tool" && p.tool === "mcp_test")
+          expect(tool?.type).toBe("tool")
+          if (tool?.type === "tool") expect(tool.state.status).toBe("error")
+        }),
+        { git: true, config: providerCfg },
+      ),
+    30_000,
+  )
+})

@@ -332,7 +332,8 @@ export const getUsage = (input: { model: Provider.Model; usage: LanguageModelUsa
   }
 
   const costInfo =
-    input.model.cost?.experimentalOver200K && tokens.input + tokens.cache.read > 200_000
+    input.model.cost?.experimentalOver200K &&
+    tokens.input + tokens.cache.read > Flag.MIMOCODE_LONG_CONTEXT_THRESHOLD
       ? input.model.cost.experimentalOver200K
       : input.model.cost
   return {

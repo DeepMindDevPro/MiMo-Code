@@ -41,6 +41,23 @@ function withMockActor(
   })
 }
 
+// P0-1: mock a classifier agent CRASH (outcome.status === "failure") to verify
+// failClosed propagation on the unavailable path (default true → die at wrap).
+function withMockActorCrash(fn: () => Promise<void>): Promise<void> {
+  const fakeActor = {
+    spawn: Effect.fn("MockActor.spawnCrash")(function* () {
+      const d = yield* Deferred.make<unknown, never>()
+      yield* Deferred.succeed(d, { status: "failure" as const, error: "classifier agent crashed" })
+      return { outcome: d }
+    }),
+  }
+  const prev = spawnRef.current
+  spawnRef.current = fakeActor as never
+  return fn().finally(() => {
+    spawnRef.current = prev
+  })
+}
+
 describe("classifier 2-stage logic — stage1 allow short-circuits, stage2 escalates on block", () => {
   const baseInput = (sessionID: string): ClassifierInput => ({
     tool: "bash",
@@ -89,22 +106,38 @@ describe("classifier 2-stage logic — stage1 allow short-circuits, stage2 escal
 })
 
 describe("classifier denial tracking — per-session isolation + fallback", () => {
-  test("3 consecutive denials trigger fallback-to-manual (unavailable)", async () => {
+  test("10 consecutive denials trigger fallback-to-manual (unavailable)", async () => {
     const sid = SessionID.make("ses-denial-3")
     clearDenialState(sid)
     await withMockActor(
       { stage1: "<block>yes</block>", stage2: "<block>yes</block>" },
       async () => {
-        // 3 denials
-        for (let i = 0; i < 3; i++) {
+        // P0-2: threshold raised 3 → 10 for 8-hour long-running sessions
+        for (let i = 0; i < 10; i++) {
           await Effect.runPromise(classify({ tool: "bash", toolInput: {}, transcript: [], mode: "both", sessionID: sid }))
         }
-        // 4th call should now fallback (unavailable) without spawning
+        // 11th call should now fallback (unavailable) without spawning
         const r = await Effect.runPromise(classify({ tool: "bash", toolInput: {}, transcript: [], mode: "both", sessionID: sid }))
         expect(r.unavailable).toBe(true)
         expect(r.reason).toContain("denial limit")
+        // P0-1: shouldFallback is a deliberate escalation ("fallback to manual"),
+        // NOT a classifier outage — failClosed:false so the wrap layer routes to
+        // a human ask instead of dying.
+        expect(r.failClosed).toBe(false)
       },
     )
+    clearDenialState(sid)
+  })
+
+  test("P0-1: classifier crash → unavailable with failClosed:true (default fail-closed)", async () => {
+    const sid = SessionID.make("ses-crash-failclosed")
+    clearDenialState(sid)
+    await withMockActorCrash(async () => {
+      const r = await Effect.runPromise(classify({ tool: "bash", toolInput: {}, transcript: [], mode: "both", sessionID: sid }))
+      expect(r.unavailable).toBe(true)
+      // default failClosed=true → wrap layer will die (deny), NOT fall through
+      expect(r.failClosed).toBe(true)
+    })
     clearDenialState(sid)
   })
 
@@ -116,8 +149,8 @@ describe("classifier denial tracking — per-session isolation + fallback", () =
     await withMockActor(
       { stage1: "<block>yes</block>", stage2: "<block>yes</block>" },
       async () => {
-        // exhaust session a
-        for (let i = 0; i < 4; i++) {
+        // exhaust session a (P0-2: 10 consecutive denials → fallback)
+        for (let i = 0; i < 11; i++) {
           await Effect.runPromise(classify({ tool: "bash", toolInput: {}, transcript: [], mode: "both", sessionID: a }))
         }
         // session b should still be fresh (not fallback)

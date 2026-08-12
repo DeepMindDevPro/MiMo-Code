@@ -1,4 +1,4 @@
-import { Cause, Deferred, Effect, Exit, Fiber, Schema, Scope, SynchronizedRef } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Option, Schema, Scope, SynchronizedRef } from "effect"
 
 export interface Runner<A, E = never> {
   readonly state: State<A, E>
@@ -125,17 +125,24 @@ export const make = <A, E = never>(
                 Effect.flatMap((exit) =>
                   exit._tag === "Success"
                     ? Effect.succeed(exit.value)
-                    : exit._tag === "Failure" &&
-                      exit.cause?._tag === "Fail" &&
-                      typeof exit.cause.error?.message === "string" &&
-                      exit.cause.error.message.includes("timed out")
-                      ? Effect.gen(function* () {
-                          yield* Fiber.interrupt(st.run.fiber)
+                    : Effect.gen(function* () {
+                        const err = Option.getOrUndefined(
+                          Cause.findErrorOption(exit.cause),
+                        ) as { message?: unknown } | undefined
+                        if (
+                          Cause.hasFails(exit.cause) &&
+                          typeof err?.message === "string" &&
+                          err.message.includes("timed out")
+                        ) {
+                          if (st._tag === "Running") {
+                            yield* Fiber.interrupt(st.run.fiber)
+                          }
                           yield* Effect.sleep("1 second")
                           yield* idleIfCurrent()
                           return yield* Effect.fail(new Error("ensureRunning: existing run timed out after 15 minutes"))
-                        })
-                      : Effect.fail(Cause.unsafeStripNullable(exit.cause)),
+                        }
+                        return yield* Effect.failCause(exit.cause)
+                      }),
                 ),
               ),
               st,
@@ -202,7 +209,7 @@ export const make = <A, E = never>(
             yield* Deferred.await(st.run.done)
               .pipe(Effect.exit, Effect.asVoid)
               .pipe(Effect.timeout("5 seconds"))
-              .pipe(Effect.orElse(() => Effect.void))
+              .pipe(Effect.catch(() => Effect.void))
             yield* idleIfCurrent()
           }),
           { _tag: "Idle" } as const,
@@ -218,8 +225,8 @@ export const make = <A, E = never>(
       case "ShellThenRun":
         return [
           Effect.gen(function* () {
-            yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.catchAll(() => Effect.void))
-            yield* stopShell(st.shell).pipe(Effect.catchAll(() => Effect.void))
+            yield* Deferred.fail(st.run.done, new Cancelled()).pipe(Effect.catch(() => Effect.void))
+            yield* stopShell(st.shell).pipe(Effect.catch(() => Effect.void))
             yield* idleIfCurrent()
           }),
           { _tag: "Idle" } as const,

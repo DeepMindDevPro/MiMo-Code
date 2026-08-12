@@ -5,7 +5,7 @@ import type { Info as ClassifierCfg } from "@/config/classifier"
 import { spawnRef } from "@/actor/spawn-ref"
 import { SessionID } from "@/session/schema"
 import type { Rule } from "./index"
-import { fromConfig } from "./index"
+import { fromConfig } from "./from-config"
 
 // §7.1 — ClassifierService: 2-stage XML classifier driven by GLM-5.2 via dual
 // system agents (classifier-fast / classifier-thinking, 〇-L D1). Path C: the
@@ -33,6 +33,7 @@ export interface ClassifierResult {
   reason?: string
   thinking?: string
   unavailable?: boolean
+  failClosed?: boolean
 }
 
 export class ClassifierError extends Schema.TaggedErrorClass<ClassifierError>()("ClassifierError", {
@@ -102,30 +103,44 @@ export function parseVerdict(text: string, stage: 1 | 2): ClassifierResult {
 }
 // §7.7 — per-session denial tracking (E44: sessionID-keyed Map + total decay).
 // Process-restart clears it (acceptable — denial is a short-window behavior).
-const DEFAULT_LIMITS = { maxConsecutive: 3, maxTotal: 20 }
+// P0-2: thresholds raised for 8-hour long-running sessions (3/20 → 10/100) so
+// transient classifier friction in a long session doesn't prematurely disable
+// auto mode. total still decays on success (recordSuccess) — see P0-3.
+export const DEFAULT_LIMITS = { maxConsecutive: 10, maxTotal: 100 }
+const CONSECUTIVE_DECAY_MS = 3_600_000
 
-interface DenialState {
+export interface DenialState {
   consecutive: number
   total: number
+  lastDecayAt: number
 }
 const denialBySession = new Map<SessionID, DenialState>()
 
-function denialState(sessionID: SessionID): DenialState {
+export function denialState(sessionID: SessionID): DenialState {
   let s = denialBySession.get(sessionID)
   if (!s) {
-    s = { consecutive: 0, total: 0 }
+    s = { consecutive: 0, total: 0, lastDecayAt: Date.now() }
     denialBySession.set(sessionID, s)
+  }
+  // P0-3: hourly consecutive reset. `consecutive` is the "stuck" signal
+  // (back-to-back denials → fallback). Resetting it each hour lets a session
+  // recover after a quiet period instead of accumulating forever. `total` is
+  // left untouched here — it decays via recordSuccess (success-driven), so the
+  // two decay mechanisms stay on separate axes (time vs activity).
+  if (Date.now() - s.lastDecayAt >= CONSECUTIVE_DECAY_MS) {
+    s.consecutive = 0
+    s.lastDecayAt = Date.now()
   }
   return s
 }
 
-function recordDenial(sessionID: SessionID) {
+export function recordDenial(sessionID: SessionID) {
   const s = denialState(sessionID)
   s.consecutive++
   s.total++
 }
 
-function recordSuccess(sessionID: SessionID) {
+export function recordSuccess(sessionID: SessionID) {
   const s = denialState(sessionID)
   s.consecutive = 0
   // E44: total decays on success (floor 0) so a long-lived process doesn't
@@ -133,7 +148,7 @@ function recordSuccess(sessionID: SessionID) {
   s.total = Math.max(0, s.total - 1)
 }
 
-function shouldFallback(sessionID: SessionID, lim: typeof DEFAULT_LIMITS): boolean {
+export function shouldFallback(sessionID: SessionID, lim: typeof DEFAULT_LIMITS): boolean {
   const s = denialState(sessionID)
   return s.consecutive >= lim.maxConsecutive || s.total >= lim.maxTotal
 }
@@ -196,21 +211,30 @@ export function classify(input: ClassifierInput): Effect.Effect<ClassifierResult
     allowRules = fromConfig(perm)
   }
   const { allow, deny } = rulesToPromptSections(allowRules)
+  // P0-1: read failClosed config (default true) and surface it on unavailable
+  // results so the Tool.execute wrap layer can decide die vs fall-through.
+  // Defaults to true (fail-closed) — a classifier outage denies rather than
+  // silently auto-allowing in auto mode.
+  const failClosed = classifierCfg?.failClosed ?? true
   const lim = {
       maxConsecutive: classifierCfg?.maxConsecutiveDenials ?? DEFAULT_LIMITS.maxConsecutive,
       maxTotal: classifierCfg?.maxTotalDenials ?? DEFAULT_LIMITS.maxTotal,
     }
     if (shouldFallback(input.sessionID, lim)) {
+      // Deliberate policy escalation ("fallback to manual"), not a classifier
+      // outage — failClosed does NOT apply. Surface failClosed:false so the
+      // wrap layer falls through to a human ask instead of dying.
       return {
         verdict: "deny" as Verdict,
         reason: "denial limit exceeded, fallback to manual",
         unavailable: true,
+        failClosed: false,
       }
     }
     // allow/deny derived from config ruleset above (§7.4) — passed to classifyOnce
 
     const stage1: ClassifierResult = yield* classifyOnce(input, 1, allow, deny)
-    if (stage1.unavailable) return stage1
+    if (stage1.unavailable) return { ...stage1, failClosed }
     if (stage1.verdict === "allow") {
       recordSuccess(input.sessionID)
       return { verdict: "allow", reason: "stage1 allow" }
@@ -222,7 +246,7 @@ export function classify(input: ClassifierInput): Effect.Effect<ClassifierResult
       return stage1
     }
     const stage2: ClassifierResult = yield* classifyOnce(input, 2, allow, deny)
-    if (stage2.unavailable) return stage2
+    if (stage2.unavailable) return { ...stage2, failClosed }
     if (stage2.verdict === "allow") {
       recordSuccess(input.sessionID)
       return stage2

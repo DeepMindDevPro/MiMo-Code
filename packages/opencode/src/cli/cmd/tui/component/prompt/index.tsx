@@ -364,6 +364,16 @@ export function Prompt(props: PromptProps) {
   const hasRightContent = createMemo(() => Boolean(props.right))
 
   function promptModelWarning() {
+    const ep = sync.data.config?.enabled_providers
+    const isJdcloudOnly = Array.isArray(ep) && ep.length === 1 && ep[0] === "glm52-jdcloud"
+    if (isJdcloudOnly) {
+      toast.show({
+        variant: "warning",
+        message: "Set GLM52_JDCLOUD_API_KEY to connect glm52-jdcloud",
+        duration: 4000,
+      })
+      return
+    }
     toast.show({
       variant: "warning",
       message: "Connect a provider to send prompts",

@@ -16,7 +16,7 @@ import { Shell } from "@/shell/shell"
 
 import { SessionCwd } from "./session-cwd"
 import { BashArity } from "@/permission/arity"
-import { DANGEROUS_BASH_PATTERNS, isDangerousRemovalPath } from "@/permission/path-safety"
+import { DANGEROUS_BASH_PATTERNS, isDangerousRemovalPath, isDangerousGitSubcommand } from "@/permission/path-safety"
 import { SandboxService, disabledStub, type SandboxInterface } from "@/sandbox/service"
 import { Context as EffectContext, Option } from "effect"
 import * as Truncate from "./truncate"
@@ -432,6 +432,11 @@ export const BashTool = Tool.define(
         if (cmd) {
           const cmdLower = cmd.toLowerCase()
           if ((DANGEROUS_BASH_PATTERNS as readonly string[]).includes(cmdLower)) scan.dangerous = true
+          // P1-1: dangerous git subcommands (force-push / reset --hard / clean -fd
+          // / branch -D) — exact-token match via isDangerousGitSubcommand so
+          // --no-force / --force-with-lease aren't false-positive'd and shell-split
+          // tricks like --fo""rce can't slip past. Marks bypass-immune human ask.
+          if (cmdLower === "git" && isDangerousGitSubcommand(tokens)) scan.dangerous = true
           if (cmdLower === "rm") {
             for (const arg of pathArgs(command, ps)) {
               if (isDangerousRemovalPath(arg)) {

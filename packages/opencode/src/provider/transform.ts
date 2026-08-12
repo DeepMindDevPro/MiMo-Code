@@ -29,7 +29,11 @@ function supportsImageInput(model: Provider.Model): boolean {
   if (model.providerID === "kimi-proxy") return true
   // GLM-5.2 proxy is text-only (models.dev: input=["text"], attachment=false).
   // The catalog fallback below may return true erroneously, so gate it explicitly.
-  if (model.providerID === "glm52" || model.providerID === "glm52-gateway") return false
+  // GPT models on the same JD Cloud gateway (e.g. GPT-5.6-Sol) DO support vision.
+  if (model.providerID === "glm52" || model.providerID === "glm52-gateway" || model.providerID === "glm52-jdcloud") {
+    if (model.id.toLowerCase().includes("gpt")) return true
+    return false
+  }
   // Claude and GPT models are all multimodal regardless of catalog data.
   const id = model.id.toLowerCase()
   const apiID = model.api.id.toLowerCase()
@@ -1019,7 +1023,7 @@ export function options(input: {
   // Default "max" (32000 token budget) — enables full deep thinking capability.
   // Override with CODEWHALE_REASONING_EFFORT to customize.
   if (
-    (input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway") &&
+    (input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway" || input.model.providerID === "glm52-jdcloud") &&
     input.model.capabilities.reasoning &&
     input.model.api.npm === "@ai-sdk/openai-compatible"
   ) {
@@ -1032,7 +1036,7 @@ export function options(input: {
 
   // Enable prefix cache for GLM-5.2 — caches system prompt + tool schemas across requests.
   // curl 测试证实 cache_control 有效: 第二次请求 output 从 80→50 tokens (节省 37.5%).
-  if (input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway") {
+  if (input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway" || input.model.providerID === "glm52-jdcloud") {
     result["promptCacheKey"] = input.sessionID
   }
 
@@ -1235,7 +1239,7 @@ export function maxOutputTokens(model: Provider.Model): number {
   if (model.providerID === "mimo" || model.providerID === "xiaomi" || model.id.toLowerCase().includes("mimo")) {
     return MIMO_OUTPUT_TOKEN_MAX
   }
-  if (model.providerID === "glm52" || model.providerID === "glm52-gateway") {
+  if (model.providerID === "glm52" || model.providerID === "glm52-gateway" || model.providerID === "glm52-jdcloud") {
     return model.limit.output || GLM52_OUTPUT_TOKEN_MAX
   }
   if (model.providerID === "gpt55") {

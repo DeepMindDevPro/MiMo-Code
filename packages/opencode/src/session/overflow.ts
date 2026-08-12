@@ -24,7 +24,16 @@ const GPT55_RESERVED_BY_EFFORT: Record<string, number> = {
 const OUTPUT_CAP_MIN = 20_000
 const LARGE_OUTPUT_THRESHOLD = 50_000
 
-export function usable(input: { cfg: Config.Info; model: Provider.Model }) {
+export function usable(input: {
+  cfg: Config.Info
+  model: Provider.Model
+  // Most recent assistant turn's output token count. When provided, the output
+  // reserve shrinks toward 2× this value (a cheap predictor of the next turn's
+  // output) to reclaim input headroom for short-output sessions. When omitted
+  // (direct usable() calls without token stats), falls back to the full
+  // maxOutput reserve.
+  recentOutput?: number
+}) {
   const context = input.model.limit.context
   if (context === 0) return 0
 
@@ -36,7 +45,23 @@ export function usable(input: { cfg: Config.Info; model: Provider.Model }) {
     (input.model.providerID === "gpt55"
       ? (GPT55_RESERVED_BY_EFFORT[effort] ?? 32_000)
       : Math.min(COMPACTION_BUFFER, maxOutput))
-  const outputReserve = maxOutput > LARGE_OUTPUT_THRESHOLD ? maxOutput : Math.min(maxOutput, OUTPUT_CAP_MIN)
+  // When limit.input is set it already equals context - maxOutput, so the
+  // output quota cannot overflow the window regardless of outputReserve —
+  // outputReserve is pure safety margin here. Shrink it toward 2× the most
+  // recent output (floored at OUTPUT_CAP_MIN, capped at maxOutput) to recover
+  // input headroom for short-output sessions. When recentOutput is unknown
+  // (direct usable() calls without token stats) or limit.input is unset, fall
+  // back to the full maxOutput reserve — that branch IS the overflow protection.
+  const dynamicReserve =
+    input.recentOutput !== undefined
+      ? Math.max(OUTPUT_CAP_MIN, Math.min(input.recentOutput * 2, maxOutput))
+      : maxOutput
+  const outputReserve =
+    maxOutput > LARGE_OUTPUT_THRESHOLD
+      ? input.model.limit.input
+        ? dynamicReserve
+        : maxOutput
+      : Math.min(maxOutput, OUTPUT_CAP_MIN)
 
   return input.model.limit.input
     ? Math.max(0, input.model.limit.input - outputReserve - reserved)
@@ -49,7 +74,7 @@ export function isOverflow(input: { cfg: Config.Info; tokens: MessageV2.Assistan
 
   const count =
     input.tokens.total || input.tokens.input + input.tokens.output + input.tokens.cache.read + input.tokens.cache.write
-  return count >= usable(input)
+  return count >= usable({ cfg: input.cfg, model: input.model, recentOutput: input.tokens.output })
 }
 
 export function pressureLevel(input: {
@@ -62,7 +87,7 @@ export function pressureLevel(input: {
 
   const count =
     input.tokens.total || input.tokens.input + input.tokens.output + input.tokens.cache.read + input.tokens.cache.write
-  const limit = usable(input)
+  const limit = usable({ cfg: input.cfg, model: input.model, recentOutput: input.tokens.output })
   if (limit === 0) return 0
 
   const ratio = count / limit

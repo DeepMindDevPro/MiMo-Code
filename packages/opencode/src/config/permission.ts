@@ -86,6 +86,7 @@ export type Info = Record<string, Rule>
 // strips __originalKeys only). This getter bridges the gap type-safely so
 // SandboxService doesn't need an `as any` at the read site.
 export function sandboxConfig(permission: Info): SandboxConfig | undefined {
+  if (!permission) return undefined
   return (permission as Record<string, unknown>).sandbox as SandboxConfig | undefined
 }
 

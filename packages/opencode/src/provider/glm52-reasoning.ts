@@ -22,6 +22,16 @@ export const EFFORT_BUDGET: Record<EffortLevel, number> = {
 }
 
 /**
+ * GLM-5.2 API 仅支持 "high" 和 "max" 两个 effort 值
+ * (reasoning_options: [{type: "effort", values: ["high", "max"]}])
+ * 将推断出的 "low"/"medium" 上调为 "high"
+ */
+export function clampEffortToGLM52(effort: EffortLevel): EffortLevel {
+  if (effort === "low" || effort === "medium") return "high"
+  return effort
+}
+
+/**
  * 特殊任务检测关键词
  * 用于识别需要高强度思考的场景 (max)
  */
@@ -215,7 +225,8 @@ export function inferEffortFromMessages(
   messages: Array<{ role: string; content: string | Array<any> }>
 ): EffortLevel {
   const lastUserMessage = extractLastUserMessage(messages)
-  return inferEffortLevel(lastUserMessage)
+  const effort = inferEffortLevel(lastUserMessage)
+  return clampEffortToGLM52(effort)
 }
 
 /**
@@ -228,11 +239,11 @@ export function buildThinkingConfig(input: string): {
   type: "adaptive" | "enabled"
   effort?: "low" | "medium" | "high" | "max"
 } {
-  // 极简单任务使用 low effort
+  // 极简单任务使用 low effort (GLM-5.2 仅支持 high/max，clamp 至 high)
   if (isTrivialTask(input)) {
     return {
       type: "adaptive",
-      effort: "low",
+      effort: clampEffortToGLM52("low"),
     }
   }
 
@@ -241,7 +252,7 @@ export function buildThinkingConfig(input: string): {
   // 使用 adaptive 模式，让模型自主调整
   return {
     type: "adaptive",
-    effort: effortLevel,
+    effort: clampEffortToGLM52(effortLevel),
   }
 }
 

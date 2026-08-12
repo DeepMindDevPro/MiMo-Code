@@ -109,7 +109,12 @@ export function stripGpt55Fields(obj: any): any {
 // Env var GPT55_REASONING_EFFORT is also read by overflow.ts (tension B).
 export function applyGpt55BodyTransform(body: Record<string, any>): Record<string, any> {
   const stripped = stripGpt55Fields(body)
-  if (!stripped.reasoning_effort) {
+  // JD Cloud gateway rejects reasoning_effort + tools in /v1/chat/completions
+  // ("Function tools with reasoning_effort are not supported"). Agent mode
+  // always sends tools, so only set reasoning_effort for toolless requests.
+  if (stripped.tools) {
+    delete stripped.reasoning_effort
+  } else if (!stripped.reasoning_effort) {
     stripped.reasoning_effort = process.env.GPT55_REASONING_EFFORT || "high"
   }
   const cap = Number(process.env.GPT55_MAX_TOKENS_CAP) || 128_000
@@ -125,7 +130,7 @@ export function applyGpt55BodyTransform(body: Record<string, any>): Record<strin
 // interleaved thinking, etc.) applies to both providers equally.
 export function isGLM52Family(providerID: string | undefined): boolean {
   if (!providerID) return false
-  return providerID === "glm52" || providerID === "glm52-gateway"
+  return providerID === "glm52" || providerID === "glm52-gateway" || providerID === "glm52-jdcloud"
 }
 
 // P2 fix (glm52 empty-output remediation, consolidated): mirrors
@@ -151,7 +156,12 @@ export function applyGlm52BodyTransform(body: Record<string, any>): Record<strin
     t && typeof t === "object" && t.type === "adaptive"
   if (!isAnthropicThinking) {
     if (!stripped.reasoning_effort) {
-      stripped.reasoning_effort = process.env.CODEWHALE_REASONING_EFFORT || "max"
+      const modelId = String(stripped.model || "").toLowerCase()
+      if (modelId.includes("gpt")) {
+        stripped.reasoning_effort = process.env.GPT56_REASONING_EFFORT || "high"
+      } else {
+        stripped.reasoning_effort = process.env.CODEWHALE_REASONING_EFFORT || "max"
+      }
     }
     if (t && typeof t === "object" && t.clear_thinking === undefined) {
       stripped.thinking.clear_thinking = false
@@ -1674,17 +1684,24 @@ const layer: Layer.Layer<
         }
 
         // load env (skipped in mimo-only mode so ANTHROPIC_API_KEY etc. don't auto-light other providers)
-        if (!Flag.MIMOCODE_DISABLE_PROVIDER_ENV) {
-          const envs = yield* env.all()
-          for (const [id, provider] of Object.entries(database)) {
-            const providerID = ProviderID.make(id)
-            if (disabled.has(providerID)) continue
-            const apiKey = provider.env.map((item) => envs[item]).find(Boolean)
-            if (!apiKey) continue
-            mergeProvider(providerID, {
-              source: "env",
-              key: provider.env.length === 1 ? apiKey : undefined,
-            })
+        // Exception: in JDCLOUD_ONLY mode, env loading is skipped globally BUT glm52-jdcloud
+        // must still load its API key from env — otherwise provider.key is undefined and
+        // the API key never reaches the HTTP Authorization header (400 "异常apikey").
+        {
+          const shouldLoadEnv =
+            !Flag.MIMOCODE_DISABLE_PROVIDER_ENV ||
+            (Flag.MIMOCODE_JDCLOUD_ONLY && !Flag.MIMOCODE_MIMO_ONLY)
+          if (shouldLoadEnv) {
+            const envs = yield* env.all()
+            for (const [id, provider] of Object.entries(database)) {
+              const providerID = ProviderID.make(id)
+              const apiKey = provider.env.map((item) => envs[item]).find(Boolean)
+              if (!apiKey) continue
+              mergeProvider(providerID, {
+                source: "env",
+                key: provider.env.length === 1 ? apiKey : undefined,
+              })
+            }
           }
         }
 
@@ -1838,6 +1855,13 @@ const layer: Layer.Layer<
           log.info("found", { providerID })
         }
 
+        if (Flag.MIMOCODE_JDCLOUD_ONLY) {
+          const allowed = new Set([ProviderID.make("glm52-jdcloud"), ProviderID.make("gpt55")])
+          for (const id of Object.keys(providers)) {
+            if (!allowed.has(ProviderID.make(id))) delete providers[ProviderID.make(id)]
+          }
+        }
+
         return {
           models: languages,
           providers,
@@ -1889,10 +1913,13 @@ const layer: Layer.Layer<
 
         if (baseURL !== undefined) options["baseURL"] = baseURL
         if (options["apiKey"] === undefined && options["authToken"] === undefined && provider.key) {
+          // Anthropic-SDK providers use authToken; OpenAI-compatible providers use apiKey.
+          // glm52-jdcloud, glm52-gateway, and gpt55 use @ai-sdk/openai-compatible and must NOT
+          // use authToken — otherwise the API key is never injected into the
+          // Authorization header, causing 400 "异常apikey" from upstream.
           if (
-            isGLM52Family(model.providerID) ||
-            model.providerID === "kimi-proxy" ||
-            model.providerID === "gpt55"
+            model.providerID === "glm52" ||
+            model.providerID === "kimi-proxy"
           ) {
             options["authToken"] = provider.key
           } else {

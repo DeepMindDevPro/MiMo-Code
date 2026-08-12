@@ -19,18 +19,9 @@ Our core development focus is the **TUI** (terminal UI) implementation in `packa
    - `action="zero_vlm"` → 直接用 `markdown` 字段，零 VLM 调用。
    - `action="columns_skip_vlm"` → 用 `columns[]` 推理泳道结构，跳 VLM。
    - `action="ocr_skip_vlm"` → 用 `ocr_text`（chi_sim 中文 OCR），跳 VLM。
-   - `action="single_vlm"` → 调 1 个 VLM：中文图调 `diagram-vision-kimi`，IT 图调 `diagram-vision-claude`。
-   - `action="doubao_single"` → 调 `diagram-vision-doubao`（draw>150 kimi 必败区，doubao 单发）。
-   - `action="cross_kimi_claude"` → **kimi+claude 并行交叉验证**（score≥0.7, draw≤150）：kimi 取 components + claude 取 flows/states，agent 聚合取并集/交集，不一致项放入 open_questions。
-   - `action="cross_doubao_claude"` → **doubao+claude 并行交叉验证**（score≥0.7, draw>150）：doubao 取 components + claude 取 flows/states，agent 聚合同上。
-   - `action="kimi_vlm"` → 调 `diagram-vision-kimi`（UI 截图/扫描流程图）。
-   - `hint="likely_flowchart"` 且 action 非 zero/columns → 先读 `columns[]` 判断图类型：含中文业务词→中文图，含英文技术词→IT 图（影响 single_vlm 选 kimi 还是 claude）。
- 4. VLM 失败时按 fallback 链切换（MCP 内部自动处理重试+降级）：
-     - cross_doubao_claude / doubao_single：doubao→kimi(K2.7→K2.6)→claude
-     - cross_kimi_claude / single_vlm(中文) / kimi_vlm：kimi(K2.7→K2.6)→minimax→claude
-     - single_vlm(IT)：claude→kimi(K2.7→K2.6)→minimax
-  5. K2.6/claude/minimax/doubao 走内部 LLM 网关（免费，需内部鉴权）；K2.7 走内部 LLM 代理（Bearer 鉴权）。无需 Anthropic API key。内置重试（2次）+ 错误矩阵降级。
- 6. 整合结果后进入代码生成。
+   - `action="doubao_vlm"` → 调 `diagram-vision-doubao`（doubao-seed-2-1-pro-260628，thinking=enabled + reasoning_effort=high + function calling 强制结构化输出，失败自动降级 kimi-k2.7-code）。
+ 4. VLM 失败时 MCP 内部自动处理重试（2次）+ 降级：doubao→kimi-k2.7-code（同一 JD Cloud API + Bearer 鉴权，零额外配置）。
+ 5. 整合结果后进入代码生成。
 
 ## Excel 处理流程
 

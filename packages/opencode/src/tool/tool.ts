@@ -188,7 +188,18 @@ function wrap<Parameters extends z.ZodType, Result extends Metadata>(
                     new Permission.DeniedError({ ruleset: [] }),
                   )
                 }
-                // unavailable + fail-open: fall through to original execute (human ask)
+                // P0-1: classifier unavailable. failClosed (default true) → deny
+                // (die). failClosed=false → fall through to original execute,
+                // which in auto mode routes to a human ask (evaluatePipeline
+                // returns "ask" for auto mode — see permission/index.ts). This
+                // keeps an unattended 8-hour run safe: a classifier outage
+                // denies by default rather than silently auto-allowing.
+                if (verdict.failClosed) {
+                  return yield* Effect.die(
+                    new Permission.DeniedError({ ruleset: [] }),
+                  )
+                }
+                // fail-open: fall through to original execute (human ask)
                 }
               }
             }

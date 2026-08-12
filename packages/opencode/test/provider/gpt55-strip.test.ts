@@ -141,7 +141,7 @@ describe("applyGpt55BodyTransform — combined (strip + inject + cap)", () => {
     expect(out.temperature).toBeUndefined()
     expect(out.top_p).toBeUndefined()
     expect(out.stop_sequences).toBeUndefined()
-    expect(out.reasoning_effort).toBe("high")
+    expect(out.reasoning_effort).toBeUndefined()
     expect(out.max_tokens).toBe(128000)
     expect(out.system).toBe("you are MiMoCode")
     expect(out.messages).toEqual([{ role: "user", content: "hello" }])

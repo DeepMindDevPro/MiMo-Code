@@ -1,6 +1,6 @@
 import { EffectLogger, InstanceState } from "@/effect"
 import { Runner } from "@/effect"
-import { Cause, Effect, Layer, Scope, Context } from "effect"
+import { Cause, Effect, Layer, Scope, Context, Option } from "effect"
 import * as Session from "./session"
 import { MessageV2 } from "./message-v2"
 import { SessionID } from "./schema"
@@ -156,20 +156,25 @@ export const layer = Layer.effect(
             Effect.flatMap((exit) =>
               exit._tag === "Success"
                 ? Effect.succeed(exit.value)
-                : exit._tag === "Failure" &&
-                  exit.cause?._tag === "Fail" &&
-                  typeof exit.cause.error?.message === "string" &&
-                  exit.cause.error.message.includes("timed out")
-                  ? Effect.gen(function* () {
+                : Effect.gen(function* () {
+                    const err = Option.getOrUndefined(
+                      Cause.findErrorOption(exit.cause),
+                    ) as { message?: unknown } | undefined
+                    if (
+                      Cause.hasFails(exit.cause) &&
+                      typeof err?.message === "string" &&
+                      err.message.includes("timed out")
+                    ) {
                       yield* Effect.logDebug("ensureRunning timed out, interrupting runner", {
                         sessionID,
                         agentID,
                         attempt: attempt + 1,
                       })
-                      yield* r.cancel()
+                      yield* r.cancel
                       throw new Error("ensureRunning timed out after 15 minutes")
-                    })
-                  : Effect.fail(Cause.unsafeStripNullable(exit.cause)),
+                    }
+                    return yield* Effect.failCause(exit.cause)
+                  }),
             ),
           )
           return result

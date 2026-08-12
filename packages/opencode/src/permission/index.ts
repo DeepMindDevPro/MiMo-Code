@@ -13,6 +13,7 @@ import { Wildcard } from "@/util"
 import { Deferred, Effect, Layer, Schema, Context, Option } from "effect"
 import os from "os"
 import { evaluate as evalRule } from "./evaluate"
+import { layer as classifierLayer } from "./classifier"
 import { PermissionID } from "./schema"
 import { type Mode, getPermissionMode, setPermissionMode } from "./mode"
 
@@ -202,16 +203,24 @@ export function evaluatePipeline(input: {
 }): PipelineResult {
   const { permission, pattern, mode, ruleset, metadata } = input
 
-  // Step 1: Layer 0 safety guardrail (bypass-immune). E43: safetyCheck is a
+  // Step 1: explicit deny rules — respected in every mode, even before
+  // safetyCheck. A deny is a deny regardless of safety status.
+  const rule = evaluate(permission, pattern, ruleset)
+  if (rule.action === "deny") return { action: "deny", reason: "denied by rule" }
+
+  // Step 2: Layer 0 safety guardrail (bypass-immune). E43: safetyCheck is a
   // boolean set by assertWriteAllowed / bash collect on dangerous paths. Forces
-  // ask regardless of mode — bypass cannot skip it.
+  // ask regardless of mode OR rule — bypass cannot skip it, and an explicit
+  // "always" allow rule does NOT override it either. safetyCheck is only set on
+  // genuinely dangerous operations (isDangerousGitSubcommand,
+  // isDangerousRemovalPath, isDangerousFilePath, hasShellInjection) — these must
+  // always prompt, even after "Allow always", because an over-broad allow rule
+  // (e.g. `bash *`) would otherwise let `git reset --hard` / `rm -rf ~` / writing
+  // `.bashrc` through silently in an unattended 8-hour run. Common commands
+  // (ls, npm run, python) never set safetyCheck, so "always" still works for them.
   if (metadata?.safetyCheck === true) {
     return { action: "ask", reason: "safety check (bypass-immune)", bypassImmune: true }
   }
-
-  // Step 2: explicit deny/allow rules — respected in every mode.
-  const rule = evaluate(permission, pattern, ruleset)
-  if (rule.action === "deny") return { action: "deny", reason: "denied by rule" }
 
   // Step 3: mode dispatch.
   switch (mode) {
@@ -397,6 +406,24 @@ export const layer = Layer.effect(
         })
       }
 
+      // Persist the updated approved ruleset to the database so "always"
+      // rules survive process restarts. Without this, approved.push above
+      // only mutates the in-memory array and is lost on next launch.
+      const ctx = yield* InstanceState.context
+      Database.use((db) =>
+        db
+          .insert(PermissionTable)
+          .values({
+            project_id: ctx.project.id,
+            data: approved,
+          })
+          .onConflictDoUpdate({
+            target: PermissionTable.project_id,
+            set: { data: approved },
+          })
+          .run(),
+      )
+
       for (const [id, item] of pending.entries()) {
         if (item.info.sessionID !== existing.info.sessionID) continue
         const ok = item.info.patterns.every(
@@ -422,33 +449,7 @@ export const layer = Layer.effect(
   }),
 )
 
-function expand(pattern: string): string {
-  if (pattern.startsWith("~/")) return os.homedir() + pattern.slice(1)
-  if (pattern === "~") return os.homedir()
-  if (pattern.startsWith("$HOME/")) return os.homedir() + pattern.slice(5)
-  if (pattern.startsWith("$HOME")) return os.homedir() + pattern.slice(5)
-  return pattern
-}
-
-export function fromConfig(permission: ConfigPermission.Info) {
-  const ruleset: Ruleset = []
-  // E34: skip non-Rule config fields. ObjectShape now carries `sandbox` (and
-  // later mode/classifier); without this guard, fromConfig would treat
-  // `sandbox:{enabled:true,...}` as a Rule and push garbage rules
-  // ({permission:"enabled", action:true}) — polluting every tool's eval.
-  const NON_RULE_KEYS = new Set(["__originalKeys", "sandbox", "mode", "classifier"])
-  for (const [key, value] of Object.entries(permission)) {
-    if (NON_RULE_KEYS.has(key)) continue
-    if (typeof value === "string") {
-      ruleset.push({ permission: key, action: value, pattern: "*" })
-      continue
-    }
-    ruleset.push(
-      ...Object.entries(value).map(([pattern, action]) => ({ permission: key, pattern: expand(pattern), action })),
-    )
-  }
-  return ruleset
-}
+export { fromConfig } from "./from-config"
 
 export function merge(...rulesets: Ruleset[]): Ruleset {
   return rulesets.flat()
@@ -510,6 +511,6 @@ export const setMode = Effect.fn("Permission.setMode")(function* (sessionID: Ses
   }
 })
 
-export const defaultLayer = layer.pipe(Layer.provide(Bus.layer))
+export const defaultLayer = layer.pipe(Layer.provide(Bus.layer), Layer.provideMerge(classifierLayer))
 
 export * as Permission from "."

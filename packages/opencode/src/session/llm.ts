@@ -557,7 +557,7 @@ const live: Layer.Layer<
       })
 
       // Always log for GLM-5.2 to help debug (no condition check)
-      const isGLM52 = input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway"
+      const isGLM52 = input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway" || input.model.providerID === "glm52-jdcloud"
       const debugEnabled = process.env.MIMOCODE_DEBUG_GLM52_RESPONSE === "1"
       if (isGLM52 || debugEnabled) {
         log.info(`[glm52-debug] model=${input.model.id} provider=${input.model.providerID} debug=${debugEnabled}`, {
@@ -724,7 +724,7 @@ const live: Layer.Layer<
               // GLM-5.2 debug: log stream events
               Stream.tap((event) =>
                 Effect.sync(() => {
-                  if ((input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway") && process.env.MIMOCODE_DEBUG_GLM52_RESPONSE === "1") {
+                  if ((input.model.providerID === "glm52" || input.model.providerID === "glm52-gateway" || input.model.providerID === "glm52-jdcloud") && process.env.MIMOCODE_DEBUG_GLM52_RESPONSE === "1") {
                     const eventType = "type" in event ? event.type : "unknown"
                     const textPreview = "text" in event && event.text ? String(event.text).slice(0, 100) : null
                     const reasoningPreview =

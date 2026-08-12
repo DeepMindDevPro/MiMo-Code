@@ -63,9 +63,27 @@ export function isIrrecoverableTarget(p: string): boolean {
   return false
 }
 
-// === §3.2 dangerous command patterns (verbatim from claude-code dangerousPatterns.ts:18-79) ===
+// === §3.2 dangerous command patterns ===
+//
+// Split into two tiers:
+//
+// 1. SAFETY_CHECK_BASH_PATTERNS — bypass-immune (safetyCheck=true). These
+//    commands can cause irreversible damage or exfiltrate data. "Allow always"
+//    NEVER overrides them — the user is re-prompted every time. Reserved for:
+//    - Privilege escalation (sudo)
+//    - Network egress (curl, wget)
+//    - Shell injection vectors (eval, exec, env, xargs)
+//    - Shell invocations (bash, sh, zsh, fish, ssh)
+//
+// 2. CODE_EXEC_INTERPRETERS — NOT bypass-immune. Script interpreters (python,
+//    node, ruby, etc.) execute arbitrary code, but they are the bread-and-butter
+//    of AI coding workflows. Marking them as safetyCheck=true made "Allow always"
+//    useless — every `python script.py` would re-prompt forever because
+//    evaluatePipeline Step 2 short-circuits before checking approved rules.
+//    These still get a normal "ask" on first use (no explicit allow rule), but
+//    "Allow always" now works: the saved rule matches and the call proceeds.
 
-export const CROSS_PLATFORM_CODE_EXEC = [
+export const CODE_EXEC_INTERPRETERS = [
   "python",
   "python3",
   "python2",
@@ -82,13 +100,21 @@ export const CROSS_PLATFORM_CODE_EXEC = [
   "yarn run",
   "pnpm run",
   "bun run",
+] as const
+
+// Retained for backward compatibility — includes interpreters for code that
+// still wants the full list (e.g. display/logging). NOT used for safetyCheck.
+export const CROSS_PLATFORM_CODE_EXEC = [
+  ...CODE_EXEC_INTERPRETERS,
   "bash",
   "sh",
   "ssh",
 ] as const
 
 export const DANGEROUS_BASH_PATTERNS = [
-  ...CROSS_PLATFORM_CODE_EXEC,
+  "bash",
+  "sh",
+  "ssh",
   "zsh",
   "fish",
   "eval",
@@ -134,4 +160,44 @@ export function hasShellInjection(p: string): boolean {
   if (p.includes("%")) return true // %VAR% (Windows)
   if (p.startsWith("=")) return true // =cmd (zsh equals)
   return false
+}
+
+/**
+ * P1-1 — detect dangerous git subcommands via exact token matching (not bare
+ * substring, which both false-positives `--no-force` and false-negatives
+ * shell-split workarounds like `"git push --fo""rce"`). `tokens[0]` must be
+ * "git"; the subcommand + flags are inspected as discrete tokens.
+ *
+ * Marks the command for bypass-immune human ask (safetyCheck) — the user can
+ * still approve, but the AI agent cannot auto-allow it. Hard-deny for the
+ * subset with no legitimate use in a coding session (force push) lives in the
+ * default permission deny rules (P1-2, agent.ts).
+ */
+export function isDangerousGitSubcommand(tokens: readonly string[]): boolean {
+  if (tokens[0]?.toLowerCase() !== "git") return false
+  const sub = tokens[1]?.toLowerCase()
+  const flags = tokens.slice(2)
+  // case-SENSITIVE flag match: git short flags are case-sensitive (-d vs -D
+  // are distinct operations for `git branch`). Subcommand stays lenient.
+  const has = (f: string) => flags.includes(f)
+  // combined short flags like -fd, -df, -fx for `git clean`
+  const hasCombined = (ch: string) =>
+    flags.some((t) => /^-[a-z]+$/i.test(t) && t.toLowerCase().includes(ch))
+  switch (sub) {
+    case "push":
+      // --force / -f force-push. --force-with-lease is intentionally NOT
+      // flagged here (it carries its own remote-divergence guard) — it is left
+      // to the deny-rule layer if the operator wishes to block it.
+      return has("--force") || has("-f")
+    case "reset":
+      return has("--hard")
+    case "clean":
+      // -f / --force / -fd / -df (force + recurse). -fdx etc. covered by hasCombined.
+      return has("-f") || has("--force") || hasCombined("f")
+    case "branch":
+      // -D force-delete (refuses-unmerged). -d / --delete (merged-only) are safe.
+      return has("-D") || (has("--delete") && (has("--force") || has("-f")))
+    default:
+      return false
+  }
 }

@@ -97,6 +97,19 @@ export const layer = Layer.effect(
             ...Object.fromEntries(whitelistedDirs.map((dir) => [dir, "allow"])),
           },
           question: "deny",
+          // P1-2: hard-deny force-push from the AI agent. Force-push has no
+          // legitimate use in an autonomous coding session — if genuinely
+          // needed the operator runs it manually outside the agent. Non-force
+          // git ops route through P1-1's bypass-immune ask (they have legit
+          // uses). evaluate uses findLast, so deny entries after "*":"allow" win.
+          bash: {
+            "*": "allow",
+            "git push --force*": "deny",
+            "git push -f*": "deny",
+            "git push -f": "deny",
+            "git push * --force*": "deny",
+            "git push * -f*": "deny",
+          },
           // mirrors github.com/github/gitignore Node.gitignore pattern for .env files
           read: {
             "*": "allow",

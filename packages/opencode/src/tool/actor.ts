@@ -107,6 +107,35 @@ function extractNamedFlags(
   return Effect.succeed({ flags, rest })
 }
 
+// Parse the --output-schema JSON value with error recovery.
+// Previously, a bare JSON.parse(flags["output-schema"]) was used, which threw
+// on malformed input (e.g. unescaped braces in model-generated prompts), crashing
+// the entire parseActorScript batch. This wrapper returns a structured Effect
+// failure that the caller (shell-wrap) formats as a teaching error — the model
+// can self-correct on the next turn instead of losing the whole batch.
+function parseOutputSchema(
+  raw: string,
+  line: number,
+): Effect.Effect<{ output_schema: Record<string, unknown> }, { kind: string; line: number; detail: string }> {
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return Effect.succeed({ output_schema: parsed })
+    }
+    return Effect.fail({
+      kind: "flag",
+      line,
+      detail: `actor: --output-schema must be a JSON object (got ${typeof parsed})`,
+    })
+  } catch (e) {
+    return Effect.fail({
+      kind: "flag",
+      line,
+      detail: `actor: --output-schema is not valid JSON: ${(e as Error).message}`,
+    })
+  }
+}
+
 const mapActorVerb = Effect.fn("mapActorVerb")(function* (verb: string | undefined, args: string[], line: number) {
   switch (verb) {
     case "run": {
@@ -128,9 +157,13 @@ const mapActorVerb = Effect.fn("mapActorVerb")(function* (verb: string | undefin
           ...(flags.timeout ? { timeout_ms: Number(flags.timeout) } : {}),
           ...(flags.command ? { command: flags.command } : {}),
           ...(flags.context ? { context: flags.context } : {}),
-          // JSON.parse throw surfaces as a parse-error for the whole script (parse
-          // is all-or-nothing); bad enum/number flag values instead defer to zod at execute.
-          ...(flags["output-schema"] ? { output_schema: JSON.parse(flags["output-schema"]) } : {}),
+          // JSON.parse is guarded: a malformed --output-schema value (e.g. unescaped
+          // braces in the model's output) previously crashed the entire parseActorScript,
+          // killing all subsequent actor commands in the batch. Now returns a structured
+          // error that the model can self-correct from on the next turn.
+          ...(flags["output-schema"]
+            ? yield* parseOutputSchema(flags["output-schema"], line)
+            : {}),
         },
       } as ActorShellArgs
     }
@@ -152,7 +185,9 @@ const mapActorVerb = Effect.fn("mapActorVerb")(function* (verb: string | undefin
           ...(flags.actor ? { actor_id: flags.actor } : {}),
           ...(flags.command ? { command: flags.command } : {}),
           ...(flags.context ? { context: flags.context } : {}),
-          ...(flags["output-schema"] ? { output_schema: JSON.parse(flags["output-schema"]) } : {}),
+          ...(flags["output-schema"]
+            ? yield* parseOutputSchema(flags["output-schema"], line)
+            : {}),
         },
       } as ActorShellArgs
     }
