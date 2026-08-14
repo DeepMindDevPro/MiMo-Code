@@ -4,9 +4,9 @@
  * 测试: 边界条件、时序、错误分类、重试上限
  */
 import { describe, test, expect } from "bun:test"
-import { SessionRetry, isRetryableTransientError, delay } from "../src/session/retry"
+import { SessionRetry, isRetryableTransientError, delay } from "../../src/session/retry"
 import { retry } from "@mimo-ai/shared/util/retry"
-import { MessageV2 } from "../src/session/message-v2"
+import { MessageV2 } from "../../src/session/message-v2"
 import type { NamedError } from "@mimo-ai/shared/util/error"
 
 // ============================================================
@@ -77,7 +77,7 @@ describe("Layer 1: Provider retry - 边界条件", () => {
     let count = 0
     await expect(
       retry(
-        () => {
+        async () => {
           times.push(Date.now())
           count++
           if (count < 3) throw new Error("fail")
@@ -229,6 +229,7 @@ describe("Layer 3: SessionRetry.delay - 退避算法", () => {
   test("retry-after-ms 优先于指数退避", () => {
     const error = new MessageV2.APIError({
       message: "rate limit",
+      isRetryable: true,
       responseHeaders: { "retry-after-ms": "5000" },
     }).toObject() as MessageV2.APIError
 
@@ -241,6 +242,7 @@ describe("Layer 3: SessionRetry.delay - 退避算法", () => {
   test("retry-after (秒) 转换正确", () => {
     const error = new MessageV2.APIError({
       message: "rate limit",
+      isRetryable: true,
       responseHeaders: { "retry-after": "15" }, // 15 秒
     }).toObject() as MessageV2.APIError
 
@@ -251,6 +253,7 @@ describe("Layer 3: SessionRetry.delay - 退避算法", () => {
   test("retry-after 2 分钟以上被 cap", () => {
     const error = new MessageV2.APIError({
       message: "rate limit",
+      isRetryable: true,
       responseHeaders: { "retry-after": "180" }, // 3 分钟
     }).toObject() as MessageV2.APIError
 

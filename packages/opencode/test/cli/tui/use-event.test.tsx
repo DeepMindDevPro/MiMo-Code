@@ -19,7 +19,7 @@ function event(payload: Event, input: { directory: string; workspace?: string })
   return {
     directory: input.directory,
     workspace: input.workspace,
-    payload,
+    payload: payload as unknown as GlobalEvent["payload"],
   }
 }
 

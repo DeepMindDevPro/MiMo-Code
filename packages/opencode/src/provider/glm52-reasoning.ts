@@ -42,7 +42,7 @@ export function clampEffortToGLM52(effort: EffortLevel): EffortLevel {
 export function clampEffortToGLM53(effort: string): EffortLevel {
   // 归一化: 环境变量可能传入 "LOW"/" High "(带空格/大写), 字面量匹配前先
   // trim + toLowerCase, 否则会静默落入 max 兜底 — 违背用户显式降档意图
-  const e = effort.trim().toLowerCase()
+  const e = effort ? effort.trim().toLowerCase() : ""
   if (e === "low" || e === "high" || e === "max") return e
   if (e === "medium") return "high"
   return "max"
@@ -249,6 +249,7 @@ export function isTrivialTask(input: string): boolean {
 export function inferEffortFromMessages(
   messages: Array<{ role: string; content: string | Array<any> }>
 ): EffortLevel {
+  if (!messages || !Array.isArray(messages)) return "high"
   const lastUserMessage = extractLastUserMessage(messages)
   const effort = inferEffortLevel(lastUserMessage)
   return clampEffortToGLM52(effort)
@@ -261,6 +262,7 @@ export function inferEffortFromMessages(
 export function inferEffortFromMessagesRaw(
   messages: Array<{ role: string; content: string | Array<any> }>
 ): EffortLevel {
+  if (!messages || !Array.isArray(messages)) return "high"
   const lastUserMessage = extractLastUserMessage(messages)
   return inferEffortLevel(lastUserMessage)
 }
@@ -314,6 +316,7 @@ export function hasAgenticHistory(
 export function inferEffortForGLM53Request(
   messages: Array<{ role: string; content: string | Array<any> }>,
 ): EffortLevel {
+  if (!messages || !Array.isArray(messages)) return "high"
   const lastUserMessage = extractLastUserMessage(messages)
   const raw = inferEffortLevel(lastUserMessage)
   if (raw !== "low" && raw !== "medium") return raw

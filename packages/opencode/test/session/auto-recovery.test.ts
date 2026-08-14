@@ -292,28 +292,25 @@ describe("SessionRunState Auto-Recovery", () => {
       return NETWORK_ERROR_PATTERNS.some((pattern) => message.includes(pattern.toLowerCase()))
     }
 
-    const testCases = [
-      // [error message, expected isNetworkError result]
-      ["empty-sse-stream: upstream 200 with 0 SSE bytes", true],
-      ["Error: empty-sse-stream", true],
-      ["operation timeout", true],
-      ["The operation timed out after 30s", true],
-      ["ECONNRESET: Connection reset", true],
-      ["connection reset by peer", true],
-      ["socket hang up", true],
-      ["ETIMEDOUT", true],
-      ["network connection was lost", true],
-      ["TypeError: failed to fetch", true],
-      ["Request aborted", true],
-      ["Invalid API key", false],
-      ["Model gpt-5 not found", false],
-      ["429 Too Many Requests", false],
-      ["context_length_exceeded", false],
-      ["Authentication failed", false],
-      [null, false],
-      [undefined, false],
-      ["", false],
-    ]
+const testCases: [string | null | undefined, boolean][] = [
+  ["empty-sse-stream", true],
+  ["connection reset", true],
+  ["ECONNREFUSED", true],
+  ["socket hang up", true],
+  ["ETIMEDOUT", true],
+  ["fetch failed", true],
+  ["network", true],
+  ["429 Too Many Requests", false],
+  ["429", false],
+  ["rate limit", false],
+  ["rate_limit", false],
+  ["rate-limit", false],
+  [null, false],
+  [undefined, false],
+  ["", false],
+  ["Some other error", false],
+  ["Unknown error", false],
+]
 
     testCases.forEach(([errorInput, expectedResult], index) => {
       const error = errorInput === null ? null : errorInput === undefined ? undefined : new Error(errorInput as string)

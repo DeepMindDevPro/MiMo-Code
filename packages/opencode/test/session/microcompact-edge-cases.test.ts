@@ -305,7 +305,7 @@ describe("MicroCompact 边缘情况测试", () => {
         const now = Date.now()
         for (let i = 0; i < 10; i++) {
           yield* Effect.promise(() =>
-            createToolOutput(info.id, now - (10 - i) * 60000, "read", { data: `obj-${i}`, count: i }, `call-${i}`)
+            createToolOutput(info.id, now - (10 - i) * 60000, "read", JSON.stringify({ data: `obj-${i}`, count: i }), `call-${i}`)
           )
         }
 
@@ -378,7 +378,7 @@ describe("MicroCompact 边缘情况测试", () => {
       },
     ]
 
-    const trigger1 = shouldTriggerTimeBasedMC(oldMessages)
+    const trigger1 = shouldTriggerTimeBasedMC(oldMessages as any)
 
     console.log("\n### 边缘情况 8: 触发条件")
     console.log(`场景1 - 消息时间（10分钟前）: trigger=${trigger1.trigger}, gap=${trigger1.gapMinutes.toFixed(1)}min`)
@@ -392,12 +392,12 @@ describe("MicroCompact 边缘情况测试", () => {
       },
     ]
 
-    const trigger2 = shouldTriggerTimeBasedMC(recentMessages)
+    const trigger2 = shouldTriggerTimeBasedMC(recentMessages as any)
     console.log(`场景2 - 消息时间（1分钟前）: trigger=${trigger2.trigger}, gap=${trigger2.gapMinutes.toFixed(1)}min`)
     expect(trigger2.trigger).toBe(false)
 
     // 场景3: 工具数量不足
-    const smartTrigger = shouldTriggerSmartMC(recentMessages)
+    const smartTrigger = shouldTriggerSmartMC(recentMessages as any)
     console.log(`场景3 - 工具数量: 0, smartTrigger=${smartTrigger.trigger}`)
     expect(smartTrigger.trigger).toBe(false)
 

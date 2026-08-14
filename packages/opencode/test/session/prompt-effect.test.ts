@@ -139,7 +139,7 @@ const mcpBase = {
 }
 
 const makeMcp = (tools: Record<string, unknown> = {}) =>
-  Layer.succeed(MCP.Service, MCP.Service.of({ ...mcpBase, tools: () => Effect.succeed(tools) }))
+  Layer.succeed(MCP.Service, MCP.Service.of({ ...mcpBase, tools: () => Effect.succeed(tools as any) }))
 
 const lsp = Layer.succeed(
   LSP.Service,

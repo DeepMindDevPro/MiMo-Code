@@ -14,7 +14,7 @@ describe("computeMetrics", () => {
       { ok: false, duration: 200, timedOut: true },
     ]
 
-    const metrics = computeMetrics(results, 500)
+    const metrics = computeMetrics(results, { maxConcurrency: 1, actualDuration: 500 })
 
     expect(metrics.totalDuration).toBe(350)
     expect(metrics.avgDuration).toBeCloseTo(116.67, 2)
@@ -42,7 +42,7 @@ describe("computeMetrics", () => {
       { ok: true, duration: 100 },
     ]
 
-    const metrics = computeMetrics(results, 500)
+    const metrics = computeMetrics(results, { maxConcurrency: 1, actualDuration: 500 })
 
     expect(metrics.parallelSpeedup).toBeCloseTo(1.67, 2)
   })
@@ -58,7 +58,7 @@ describe("computeMetrics", () => {
   it("handles empty results", () => {
     const results: { ok: boolean; duration: number }[] = []
 
-    const metrics = computeMetrics(results, 100)
+    const metrics = computeMetrics(results, { maxConcurrency: 1, actualDuration: 100 })
 
     expect(metrics.totalDuration).toBe(0)
     expect(metrics.avgDuration).toBeNaN()

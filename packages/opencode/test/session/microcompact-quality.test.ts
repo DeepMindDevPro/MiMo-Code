@@ -166,7 +166,7 @@ describe("MicroCompact 质量影响测试", () => {
 
         // 验证关键信息保留在最近的工具中
         const recentTools = compactableAfter.slice(-5)
-        const recentOutputs = recentTools.map((t) => t.state.output as string)
+        const recentOutputs = recentTools.map((t) => (t.state as { output?: string }).output as string)
 
         console.log("\n### 保留的工具输出")
         for (const output of recentOutputs) {
@@ -253,14 +253,14 @@ describe("MicroCompact 质量影响测试", () => {
 
         console.log("\n### 保留的工具（最后5个）")
         compactable.slice(-5).forEach((tool, i) => {
-          const output = tool.state.output as string
+          const output = (tool.state as { output?: string }).output as string
           console.log(`${i + 1}. [${tool.tool}] ${output.substring(0, 50)}...`)
         })
 
         // 验证
         expect(result.kept).toBe(5)
 
-        const keptOutputs = compactable.slice(-5).map((t) => t.state.output as string)
+        const keptOutputs = compactable.slice(-5).map((t) => (t.state as { output?: string }).output as string)
 
         // 验证新工具被保留
         expect(keptOutputs).toContain("Project structure: src/, tests/, config/")
@@ -334,7 +334,7 @@ describe("MicroCompact 质量影响测试", () => {
         expect(compactable1.length).toBe(compactable2.length)
 
         for (let i = 0; i < compactable1.length; i++) {
-          expect(compactable1[i].state.output).toBe(compactable2[i].state.output)
+          expect((compactable1[i].state as { output?: string }).output).toBe((compactable2[i].state as { output?: string }).output)
         }
 
         console.log("✓ 重复调用不改变已压缩的内容")
