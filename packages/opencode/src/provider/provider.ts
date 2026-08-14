@@ -18,7 +18,12 @@ import { Flag } from "../flag/flag"
 import { zod } from "@/util/effect-zod"
 import { iife } from "@/util/iife"
 import { Global } from "../global"
-import { inferEffortFromMessages } from "./glm52-reasoning"
+import {
+  inferEffortFromMessages,
+  inferEffortForGLM53Request,
+  clampEffortToGLM53,
+  isGLM53Model,
+} from "./glm52-reasoning"
 import path from "path"
 import { pathToFileURL } from "url"
 import { Effect, Layer, Context, Schema, Types } from "effect"
@@ -160,7 +165,12 @@ export function applyGlm52BodyTransform(body: Record<string, any>): Record<strin
       if (modelId.includes("gpt")) {
         stripped.reasoning_effort = process.env.GPT56_REASONING_EFFORT || "high"
       } else {
-        stripped.reasoning_effort = process.env.CODEWHALE_REASONING_EFFORT || "max"
+        const effort = process.env.CODEWHALE_REASONING_EFFORT || "max"
+        // GLM-5.3 value set is {low, high, max} — clamp env/invalid values
+        // (e.g. "medium" would be rejected with HTTP 400 by the 5.3 endpoint).
+        stripped.reasoning_effort = isGLM53Model(modelId)
+          ? clampEffortToGLM53(effort)
+          : effort
       }
     }
     if (t && typeof t === "object" && t.clear_thinking === undefined) {
@@ -183,6 +193,29 @@ export function applyGlm52BodyTransform(body: Record<string, any>): Record<strin
     const envEffort = process.env.CODEWHALE_REASONING_EFFORT
     if (!envEffort) {
       stripped.thinking.effort = inferredEffort
+    }
+  }
+  // v3.7 (2026-08-14): Dynamic effort for GLM-5.3 (OpenAI-compatible path).
+  // GLM-5.3 via jdcloud direct speaks the OpenAI-compatible protocol where
+  // thinking.type is "enabled" (NOT "adaptive"), so the branch above never
+  // fires and 5.3 was stuck at the static "max" default. Infer effort from
+  // the last user message and clamp to the 5.3 value set {low, high, max}:
+  // 5.3 is the first GLM to support "low", unlocking large token savings on
+  // trivial turns (5.3 token efficiency +22% vs 5.2 on Z.ai Code Bench).
+  // This overrides the static default injected by transform.ts — same
+  // precedence as the adaptive branch above: env CODEWHALE_REASONING_EFFORT
+  // (explicit user override) always wins over dynamic inference.
+  if (
+    !isAnthropicThinking &&
+    !isAdaptiveThinking &&
+    Array.isArray(stripped.messages) &&
+    isGLM53Model(String(stripped.model || ""))
+  ) {
+    const envEffort = process.env.CODEWHALE_REASONING_EFFORT
+    if (!envEffort) {
+      stripped.reasoning_effort = clampEffortToGLM53(
+        inferEffortForGLM53Request(stripped.messages),
+      )
     }
   }
   // v3.5 (2026-08-02): Enable prefix cache for GLM-5.2 Anthropic protocol.
@@ -1856,7 +1889,7 @@ const layer: Layer.Layer<
         }
 
         if (Flag.MIMOCODE_JDCLOUD_ONLY) {
-          const allowed = new Set([ProviderID.make("glm52-jdcloud"), ProviderID.make("gpt55")])
+          const allowed = new Set([ProviderID.make("glm52-jdcloud"), ProviderID.make("jdcloud"), ProviderID.make("gpt55")])
           for (const id of Object.keys(providers)) {
             if (!allowed.has(ProviderID.make(id))) delete providers[ProviderID.make(id)]
           }

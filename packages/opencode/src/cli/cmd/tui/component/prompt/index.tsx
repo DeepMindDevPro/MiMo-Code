@@ -228,19 +228,25 @@ export function Prompt(props: PromptProps) {
       return
     }
     if (state === "finishing") return
-    // Start streaming — only validate the active mode's provider
+    // Start streaming — resolve ASR and (if voice control) control credentials
     const voiceConfig = sync.data.config.voice
     const resolved = Voice.resolveVoiceConfig(voiceConfig)
-    const activeConfig = voiceControlEnabled() ? resolved.control : resolved.asr
-    const creds = Voice.resolveCredentials(sync.data.provider, activeConfig)
-    if ("error" in creds) {
-      const vars = { provider: creds.providerID, model: creds.model }
-      const msg = !voiceConfig ? t("tui.voice.error.no_auth")
-        : creds.error === "not_found" ? t("tui.voice.error.provider_not_found", vars)
-        : creds.error === "no_url" ? t("tui.voice.error.no_url", vars)
+    const showCredError = (c: { error: string; providerID: string; model: string }) => {
+      const vars = { provider: c.providerID, model: c.model }
+      const voiceUnconfigured = !voiceConfig || (!voiceConfig.asr_model && !voiceConfig.control_model)
+      const msg = voiceUnconfigured ? t("tui.voice.error.no_auth")
+        : c.error === "not_found" ? t("tui.voice.error.provider_not_found", vars)
+        : c.error === "no_url" ? t("tui.voice.error.no_url", vars)
         : t("tui.voice.error.no_auth_provider", vars)
       toast.show({ message: msg, variant: "error" })
-      return
+    }
+    const asrCreds = Voice.resolveCredentials(sync.data.provider, resolved.asr)
+    if ("error" in asrCreds) { showCredError(asrCreds); return }
+    let controlCreds: { apiKey: string; baseUrl: string } | null = null
+    if (voiceControlEnabled()) {
+      const cc = Voice.resolveCredentials(sync.data.provider, resolved.control)
+      if ("error" in cc) { showCredError(cc); return }
+      controlCreds = cc
     }
     if (!Voice.isAvailable()) {
       toast.show({ message: t("tui.voice.error.no_recorder"), variant: "error" })
@@ -277,8 +283,11 @@ export function Prompt(props: PromptProps) {
 
               const ctrl = await Voice.processVoiceControl({
                 audio: segment.audio,
-                apiKey: creds.apiKey,
-                baseUrl: creds.baseUrl,
+                asrApiKey: asrCreds.apiKey,
+                asrBaseUrl: asrCreds.baseUrl,
+                asrModel: resolved.asr.model,
+                apiKey: controlCreds!.apiKey,
+                baseUrl: controlCreds!.baseUrl,
                 model: resolved.control.model,
                 currentText,
                 currentAgent,
@@ -309,8 +318,8 @@ export function Prompt(props: PromptProps) {
         } else {
           Voice.transcribeAudio({
             audio: segment.audio,
-            apiKey: creds.apiKey,
-            baseUrl: creds.baseUrl,
+            apiKey: asrCreds.apiKey,
+            baseUrl: asrCreds.baseUrl,
             model: resolved.asr.model,
           }).then((text) => {
             if (text) {

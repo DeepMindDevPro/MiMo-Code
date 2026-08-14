@@ -319,6 +319,9 @@ describe("voice", () => {
       const { processVoiceControl } = await import("../../../src/cli/cmd/tui/util/voice")
       const result = await processVoiceControl({
         audio: new Int16Array(100),
+        asrApiKey: "test-key",
+        asrBaseUrl: "http://127.0.0.1:1",
+        asrModel: "test-asr",
         apiKey: "test-key",
         baseUrl: "http://127.0.0.1:1",
         currentText: "",
@@ -332,6 +335,9 @@ describe("voice", () => {
       const { processVoiceControl } = await import("../../../src/cli/cmd/tui/util/voice")
       const result = await processVoiceControl({
         audio: new Int16Array(100),
+        asrApiKey: "test-key",
+        asrBaseUrl: "http://127.0.0.1:1",
+        asrModel: "test-asr",
         apiKey: "test-key",
         baseUrl: "http://127.0.0.1:1",
         model: "custom-provider/mimo-v2.5",

@@ -32,6 +32,31 @@ export function clampEffortToGLM52(effort: EffortLevel): EffortLevel {
 }
 
 /**
+ * GLM-5.3 API 支持 "low"、"high"、"max" 三个 effort 值
+ * (5.3 新增 low 档，但仍不支持 "medium")
+ * - low/high/max 原样保留 (low 档利用 5.3 的 token 效率优势)
+ * - medium 上调为 high
+ * - 非法值兜底为 max (5.3 默认档，安全)
+ * 接受 string 而非 EffortLevel，以便直接处理环境变量传入的任意值
+ */
+export function clampEffortToGLM53(effort: string): EffortLevel {
+  // 归一化: 环境变量可能传入 "LOW"/" High "(带空格/大写), 字面量匹配前先
+  // trim + toLowerCase, 否则会静默落入 max 兜底 — 违背用户显式降档意图
+  const e = effort.trim().toLowerCase()
+  if (e === "low" || e === "high" || e === "max") return e
+  if (e === "medium") return "high"
+  return "max"
+}
+
+/**
+ * 判断模型是否为 GLM-5.3（按模型 ID 宽松匹配）
+ */
+export function isGLM53Model(modelId: string | undefined): boolean {
+  if (!modelId) return false
+  return modelId.toLowerCase().includes("glm-5.3")
+}
+
+/**
  * 特殊任务检测关键词
  * 用于识别需要高强度思考的场景 (max)
  */
@@ -227,6 +252,76 @@ export function inferEffortFromMessages(
   const lastUserMessage = extractLastUserMessage(messages)
   const effort = inferEffortLevel(lastUserMessage)
   return clampEffortToGLM52(effort)
+}
+
+/**
+ * 根据 messages 推断 effort 级别 (未 clamp 的原始值)
+ * 调用方需根据目标模型自行 clamp (GLM-5.2 / GLM-5.3)
+ */
+export function inferEffortFromMessagesRaw(
+  messages: Array<{ role: string; content: string | Array<any> }>
+): EffortLevel {
+  const lastUserMessage = extractLastUserMessage(messages)
+  return inferEffortLevel(lastUserMessage)
+}
+
+/**
+ * 续接模式: 多轮任务中的简短确认/推进指令。
+ * 这些输入本身极短 (会被 TRIVIAL/token 阈值判为 low), 但语义上是
+ * 长程任务的延续, 必须保持较高思考档位。
+ */
+const CONTINUATION_PATTERNS = [
+  /^继续|^下一步|^接着|^go on$|^continue$|^next$/i,
+]
+
+/**
+ * 任务动词模式: 子代理 (general/coordinator 等) 的首条指令往往很短
+ * (如 "修复 src/foo.ts 中的 bug", <20 token), 会被误判为 low。
+ * 含任务动词的输入无论长短都不应低于 high。
+ */
+const TASK_ACTION_PATTERNS = [
+  /修复|实现|创建|修改|重构|排查|补齐|完善|编写|添加|删除|测试|部署/,
+  /\b(fix|implement|create|modify|refactor|debug|write|add|update|build|migrate|delete|test|deploy)\b/i,
+]
+
+/**
+ * 判断 messages 中是否已有 agentic 历史 (assistant 回复或 tool 结果)。
+ * - 有历史说明当前轮是续接轮 (或 compaction 后的重建轮), 不允许降档到 low。
+ * - 同时缓解 compaction/checkpoint 合成 user 摘要消息劫持推断的问题:
+ *   存在工具调用历史时地板为 high, 摘要文本只会向上抬升不会向下误降。
+ */
+export function hasAgenticHistory(
+  messages: Array<{ role: string; content: string | Array<any>; tool_calls?: unknown }>,
+): boolean {
+  return messages.some(
+    (m) => m.role === "assistant" || m.role === "tool" || (m as any).tool_calls !== undefined,
+  )
+}
+
+/**
+ * GLM-5.3 请求级 effort 推断 (带降档防护)。
+ *
+ * 在 inferEffortFromMessagesRaw 之上增加三重地板, 仅当原始推断为
+ * low/medium 时生效:
+ *   1. agentic 历史 (assistant/tool 消息存在) -> high  [续接轮防护]
+ *   2. 续接模式匹配 -> high                             ["继续"/"next" 等]
+ *   3. 任务动词匹配 -> high                             [子代理短指令防护]
+ * 全新会话的纯问答轮 (无历史、无任务动词) 仍可降档到 low,
+ * 保留 5.3 low 档的 token 节省收益。
+ *
+ * 返回值可能为 medium, 调用方需经 clampEffortToGLM53 映射到 5.3 值域。
+ */
+export function inferEffortForGLM53Request(
+  messages: Array<{ role: string; content: string | Array<any> }>,
+): EffortLevel {
+  const lastUserMessage = extractLastUserMessage(messages)
+  const raw = inferEffortLevel(lastUserMessage)
+  if (raw !== "low" && raw !== "medium") return raw
+  if (hasAgenticHistory(messages)) return "high"
+  const trimmed = lastUserMessage.trim()
+  if (CONTINUATION_PATTERNS.some((p) => p.test(trimmed))) return "high"
+  if (TASK_ACTION_PATTERNS.some((p) => p.test(trimmed))) return "high"
+  return raw
 }
 
 /**

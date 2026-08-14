@@ -1,4 +1,5 @@
 import { Log, Process } from "@/util"
+import { Flag } from "@/flag/flag"
 import { which } from "@/util/which"
 import { RealtimeVAD, type VADSegment } from "./vad"
 import z from "zod"
@@ -7,6 +8,8 @@ const log = Log.create({ service: "tui.voice" })
 
 const DEFAULT_ASR_MODEL = "xiaomi/mimo-v2.5-asr"
 const DEFAULT_CONTROL_MODEL = "xiaomi/mimo-v2.5"
+const JDCLOUD_ASR_MODEL = "jdcloud/mimo-v2.5-asr"
+const JDCLOUD_CONTROL_MODEL = "jdcloud/mimo-v2.5"
 
 export type VoiceProviderConfig = {
   providerID: string
@@ -20,14 +23,19 @@ export function resolveCredentials(
   providers: Array<{ id: string; key?: string; options: Record<string, unknown>; models: Record<string, { api: { url: string } }> }>,
   config: VoiceProviderConfig,
 ): VoiceCredentials | VoiceCredentialError {
-  const provider = providers.find((p) => p.id === config.providerID)
+  let provider = providers.find((p) => p.id === config.providerID)
+  if (!provider && Flag.MIMOCODE_JDCLOUD_ONLY) {
+    provider = providers.find((p) => p.id === "glm52-jdcloud")
+  }
   if (!provider) return { error: "not_found", providerID: config.providerID, model: config.model }
   const apiKey = provider.key || (provider.options?.apiKey as string | undefined)
   if (!apiKey) return { error: "no_key", providerID: config.providerID, model: config.model }
   const baseUrl = (provider.options?.baseURL as string)
     || Object.values(provider.models)[0]?.api?.url
     || (config.providerID === "xiaomi" ? "https://api.xiaomimimo.com/v1" : undefined)
+    || (config.providerID === "jdcloud" ? "https://ai-api.jdcloud.com/v1" : undefined)
   if (!baseUrl) return { error: "no_url", providerID: config.providerID, model: config.model }
+  log.debug("voice credentials resolved", { providerID: config.providerID, model: config.model, hasKey: !!apiKey, baseUrl })
   return { apiKey, baseUrl }
 }
 
@@ -35,8 +43,9 @@ export function resolveVoiceConfig(voiceConfig?: { asr_model?: string; control_m
   asr: VoiceProviderConfig
   control: VoiceProviderConfig
 } {
-  const asrModelID = voiceConfig?.asr_model || DEFAULT_ASR_MODEL
-  const controlModelID = voiceConfig?.control_model || DEFAULT_CONTROL_MODEL
+  const jdcloud = Flag.MIMOCODE_JDCLOUD_ONLY
+  const asrModelID = voiceConfig?.asr_model || (jdcloud ? JDCLOUD_ASR_MODEL : DEFAULT_ASR_MODEL)
+  const controlModelID = voiceConfig?.control_model || (jdcloud ? JDCLOUD_CONTROL_MODEL : DEFAULT_CONTROL_MODEL)
   return {
     asr: parseModelID(asrModelID),
     control: parseModelID(controlModelID),
@@ -192,6 +201,7 @@ export async function stopStreaming(handle: StreamingHandle) {
 }
 
 // Xiaomi ASR uses a proprietary data-URL audio format and asr_options field, not the standard OpenAI input_audio schema.
+// Doubao ASR uses a WebSocket connection to /v1/asr with audio_base64 and streaming JSON frames.
 export async function transcribeAudio(opts: {
   audio: Int16Array
   apiKey: string
@@ -199,11 +209,13 @@ export async function transcribeAudio(opts: {
   model?: string
 }): Promise<string | null> {
   const model = opts.model || "mimo-v2.5-asr"
+  if (model.toLowerCase().startsWith("doubao")) return transcribeAudioDoubao({ ...opts, model })
   const samples = opts.audio.length
-  log.debug("transcribe request", { model, samples })
+  const durationSec = (samples / 16000).toFixed(2)
   const wavBuffer = encodeWav(opts.audio)
   const base64 = Buffer.from(wavBuffer).toString("base64")
   const url = `${opts.baseUrl.replace(/\/+$/, "")}/chat/completions`
+  log.debug("transcribe request", { model, samples, durationSec, url, apiKeyPrefix: opts.apiKey?.slice(0, 10) })
 
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 30_000)
@@ -221,22 +233,104 @@ export async function transcribeAudio(opts: {
       asr_options: { language: "auto" },
     }),
     signal: controller.signal,
-  }).catch(() => null)
+  }).catch((err: unknown) => {
+    const isTimeout = err instanceof Error && err.name === "AbortError"
+    log.warn("transcribe fetch error", { model, error: err instanceof Error ? err.message : String(err), isTimeout })
+    return null
+  })
 
   clearTimeout(timeout)
   if (!res || !res.ok) {
     const body = await res?.text().catch(() => "")
-    log.warn("transcribe failed", { model, status: res?.status, body })
+    const status = res?.status
+    const reason = !res ? "fetch_failed"
+      : status === 401 || status === 403 ? "auth_failed"
+      : status === 404 ? "model_not_found"
+      : status === 429 ? "rate_limited"
+      : status && status >= 500 ? "server_error"
+      : "http_error"
+    log.warn("transcribe failed", { model, status, reason, body: body?.slice(0, 500) })
     return null
   }
   try {
     const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
     const text = data.choices?.[0]?.message?.content?.trim() || null
+    if (!text) log.warn("transcribe empty result", { model, response: JSON.stringify(data).slice(0, 500) })
     log.debug("transcribe result", { model, length: text?.length ?? 0 })
     return text
-  } catch {
+  } catch (err) {
+    log.warn("transcribe json parse failed", { model, error: err instanceof Error ? err.message : String(err) })
     return null
   }
+}
+
+async function transcribeAudioDoubao(opts: {
+  audio: Int16Array
+  apiKey: string
+  baseUrl: string
+  model: string
+}): Promise<string | null> {
+  const wavBuffer = encodeWav(opts.audio)
+  const base64 = Buffer.from(wavBuffer).toString("base64")
+  const wsUrl = opts.baseUrl.replace(/^http/, "ws").replace(/\/+$/, "") + "/asr"
+  log.debug("doubao asr request", { model: opts.model, wsUrl })
+
+  return new Promise<string | null>((resolve) => {
+    let finalText = ""
+    let done = false
+
+    const ws = new WebSocket(wsUrl, {
+      headers: {
+        Authorization: `Bearer ${opts.apiKey}`,
+        "Content-Type": "application/json",
+      },
+    } as never)
+
+    const timer = setTimeout(() => {
+      done = true
+      try { ws.close() } catch {}
+      resolve(finalText || null)
+    }, 30_000)
+
+    ws.onopen = () => {
+      log.debug("doubao asr connected", { model: opts.model })
+      ws.send(JSON.stringify({
+        model: opts.model,
+        audio_base64: base64,
+        params: {
+          audio: { format: "wav" },
+          request: { enable_itn: true, enable_punc: true },
+        },
+      }))
+    }
+
+    ws.onmessage = (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(typeof event.data === "string" ? event.data : "") as { result?: { text?: string }; is_last_package?: boolean }
+        if (data.result?.text) finalText = data.result.text
+        if (data.is_last_package) {
+          if (!done) {
+            done = true
+            clearTimeout(timer)
+            try { ws.close() } catch {}
+            resolve(finalText || null)
+          }
+        }
+      } catch {}
+    }
+
+    ws.onerror = () => {
+      log.warn("doubao asr error", { model: opts.model })
+    }
+
+    ws.onclose = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      log.debug("doubao asr closed", { model: opts.model, length: finalText.length })
+      resolve(finalText || null)
+    }
+  })
 }
 
 export const SEND_RE = /^(发送|send\s*it)$/i
@@ -373,7 +467,28 @@ export function parseVoiceControl(raw: string): VoiceControlResult | null {
   try {
     const parsed = JSON.parse(raw) as unknown
     const result = VoiceControlSchema.safeParse(parsed)
-    return result.success ? result.data : null
+    if (result.success) return result.data
+    const actions: VoiceAction[] = []
+    const obj = parsed as Record<string, unknown>
+    if (obj.action && typeof obj.action === "object") {
+      const act = obj.action as Record<string, unknown>
+      if (typeof act.text === "string") actions.push({ action: "edit", text: act.text })
+      if (obj.send === true) actions.push({ action: "send" })
+      if (typeof obj.agent === "string") actions.push({ action: "agent", agent: obj.agent })
+    } else if (typeof obj.text === "string") {
+      actions.push({ action: "edit", text: obj.text })
+      if (obj.send === true) actions.push({ action: "send" })
+    } else if (Array.isArray(obj.actions)) {
+      for (const item of obj.actions) {
+        if (typeof item !== "object" || item === null) continue
+        const it = item as Record<string, unknown>
+        if (it.action === "edit" && typeof it.text === "string") actions.push({ action: "edit", text: it.text })
+        else if (it.action === "send") actions.push({ action: "send" })
+        else if (it.action === "agent" && typeof it.agent === "string") actions.push({ action: "agent", agent: it.agent })
+        else if (typeof it.text === "string") actions.push({ action: "edit", text: it.text })
+      }
+    }
+    return actions.length > 0 ? { actions } : null
   } catch {
     return null
   }
@@ -381,6 +496,9 @@ export function parseVoiceControl(raw: string): VoiceControlResult | null {
 
 export async function processVoiceControl(opts: {
   audio: Int16Array
+  asrApiKey: string
+  asrBaseUrl: string
+  asrModel: string
   apiKey: string
   baseUrl: string
   model?: string
@@ -389,11 +507,22 @@ export async function processVoiceControl(opts: {
   availableAgents: string[]
   sendEnabled?: boolean
 }): Promise<VoiceControlResult | null> {
-  const model = opts.model || "mimo-v2.5"
   const samples = opts.audio.length
-  log.debug("voice control request", { model, samples, agent: opts.currentAgent })
-  const wavBuffer = encodeWav(opts.audio)
-  const base64 = Buffer.from(wavBuffer).toString("base64")
+  log.debug("voice control request", { asrModel: opts.asrModel, ctrlModel: opts.model, samples, agent: opts.currentAgent })
+
+  const text = await transcribeAudio({
+    audio: opts.audio,
+    apiKey: opts.asrApiKey,
+    baseUrl: opts.asrBaseUrl,
+    model: opts.asrModel,
+  })
+  if (!text) {
+    log.warn("voice control asr failed", { model: opts.asrModel })
+    return null
+  }
+  log.debug("voice control asr result", { model: opts.asrModel, text })
+
+  const model = opts.model || "mimo-v2.5"
   const url = `${opts.baseUrl.replace(/\/+$/, "")}/chat/completions`
 
   const userContext = JSON.stringify({
@@ -412,7 +541,6 @@ export async function processVoiceControl(opts: {
     headers: {
       "Content-Type": "application/json",
       "Authorization": `Bearer ${opts.apiKey}`,
-      "X-Mimo-Source": "mimocode-cli",
     },
     body: JSON.stringify({
       model,
@@ -422,29 +550,44 @@ export async function processVoiceControl(opts: {
           role: "user",
           content: [
             { type: "text", text: userContext },
-            { type: "input_audio", input_audio: { data: base64, format: "wav" } },
+            { type: "text", text: `Transcribed speech: ${text}` },
           ],
         },
       ],
       response_format: { type: "json_object" },
     }),
     signal: controller.signal,
-  }).catch(() => null)
+  }).catch((err: unknown) => {
+    const isTimeout = err instanceof Error && err.name === "AbortError"
+    log.warn("voice control fetch error", { model, error: err instanceof Error ? err.message : String(err), isTimeout })
+    return null
+  })
 
   clearTimeout(timeout)
   if (!res || !res.ok) {
     const body = await res?.text().catch(() => "")
-    log.warn("voice control failed", { model, status: res?.status, body })
+    const status = res?.status
+    const reason = !res ? "fetch_failed"
+      : status === 401 || status === 403 ? "auth_failed"
+      : status === 404 ? "model_not_found"
+      : status === 429 ? "rate_limited"
+      : status && status >= 500 ? "server_error"
+      : "http_error"
+    log.warn("voice control failed", { model, status, reason, body: body?.slice(0, 500) })
     return null
   }
   try {
     const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
     const content = data.choices?.[0]?.message?.content
-    if (!content) return null
+    if (!content) {
+      log.warn("voice control empty result", { model, response: JSON.stringify(data).slice(0, 500) })
+      return null
+    }
     const result = parseVoiceControl(content)
     log.debug("voice control result", { model, actions: result?.actions.length ?? 0 })
     return result
-  } catch {
+  } catch (err) {
+    log.warn("voice control json parse failed", { model, error: err instanceof Error ? err.message : String(err) })
     return null
   }
 }

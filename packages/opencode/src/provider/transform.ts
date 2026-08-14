@@ -5,6 +5,7 @@ import type { JSONSchema } from "zod/v4/core"
 import type * as Provider from "./provider"
 import type * as ModelsDev from "./models"
 import { iife } from "@/util/iife"
+import { clampEffortToGLM53 } from "./glm52-reasoning"
 import { Flag } from "@/flag/flag"
 
 type Modality = NonNullable<ModelsDev.Model["modalities"]>["input"][number]
@@ -1027,7 +1028,15 @@ export function options(input: {
     input.model.capabilities.reasoning &&
     input.model.api.npm === "@ai-sdk/openai-compatible"
   ) {
-    result["reasoning_effort"] = process.env.CODEWHALE_REASONING_EFFORT || "max"
+    let effort = process.env.CODEWHALE_REASONING_EFFORT || "max"
+    // GLM-5.3 only accepts reasoning_effort ∈ {low, high, max} — medium/xhigh/minimal/none
+    // are rejected with a 400 error (per docs.bigmodel.cn thinking guide). Coerce invalid
+    // values via clampEffortToGLM53 (medium→high, anything else→max) so a stray
+    // CODEWHALE_REASONING_EFFORT setting cannot break GLM-5.3. Shared with provider.ts.
+    if (`${input.model.id} ${input.model.api.id ?? ""}`.toLowerCase().includes("glm-5.3")) {
+      effort = clampEffortToGLM53(effort)
+    }
+    result["reasoning_effort"] = effort
   }
 
   if (input.model.providerID === "openai" || input.providerOptions?.setCacheKey) {

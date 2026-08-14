@@ -10,6 +10,7 @@ import PROMPT_GPT from "./prompt/gpt.txt"
 import PROMPT_KIMI from "./prompt/kimi.txt"
 import PROMPT_KIMI_K27_CODE from "./prompt/kimi-k27-code.txt"
 import PROMPT_GLM52 from "./prompt/glm52.txt"
+import PROMPT_GLM53 from "./prompt/glm53.txt"
 import PROMPT_GPT55 from "./prompt/gpt55.txt"
 
 import PROMPT_CODEX from "./prompt/codex.txt"
@@ -34,6 +35,7 @@ export function provider(model: Provider.Model) {
   if (model.api.id.toLowerCase().includes("trinity")) return [PROMPT_TRINITY]
   if (model.api.id.toLowerCase().includes("k2.7")) return [PROMPT_KIMI_K27_CODE]
   if (model.api.id.toLowerCase().includes("kimi")) return [PROMPT_KIMI]
+  if (model.api.id.toLowerCase().includes("glm-5.3")) return [PROMPT_GLM53]
   if (model.providerID === "glm52" || model.providerID === "glm52-gateway" || model.providerID === "glm52-jdcloud" || model.api.id.toLowerCase().includes("glm")) return [PROMPT_GLM52]
   return [PROMPT_DEFAULT]
 }
