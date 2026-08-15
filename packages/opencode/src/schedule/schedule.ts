@@ -1,6 +1,7 @@
 import { Context, Effect, Layer, Schema } from "effect"
 import { ulid } from "ulid"
-import { Database, eq, and, lte, asc } from "@/storage"
+import { Database, eq, and, lte, asc, isNull } from "@/storage"
+import { InboxTable } from "@/inbox/inbox.sql"
 import { Bus } from "@/bus"
 import { Log } from "@/util"
 import { Service as InboxService, defaultLayer as inboxDefaultLayer } from "@/inbox/inbox"
@@ -134,6 +135,21 @@ export const layer = Layer.effect(
         )
         if (claimed.length === 0) continue
 
+        // P2+.U2 (§4.5) latest-only coalescing: an every_seconds reminder
+        // whose previous dispatch is still unconsumed in the inbox collapses
+        // into the newest delivery — delete the stale row keyed by
+        // message_id, then insert the fresh one. N overdue periods deliver
+        // exactly ONE message, never a backlog replay.
+        const dedupeKey = `schedule:${row.id}`
+        yield* Effect.sync(() =>
+          Database.use((db) =>
+            db
+              .delete(InboxTable)
+              .where(and(eq(InboxTable.message_id, dedupeKey), isNull(InboxTable.claimed_at)))
+              .run(),
+          ),
+        )
+
         const sendExit = yield* inbox
           .send({
             receiverSessionID: row.session_id,
@@ -141,10 +157,28 @@ export const layer = Layer.effect(
             content: JSON.stringify(row.payload),
             target: "next-turn",
             type: "schedule",
+            messageId: dedupeKey,
           })
           .pipe(Effect.exit)
         if (sendExit._tag === "Failure") {
-          log.warn("schedule dispatch inbox.send failed", { id: row.id, cause: String(sendExit.cause) })
+          // P2+.U4 (§4.5): a rejected send (e.g. receiver not registered yet)
+          // must not strand the row in "dispatched" — revert to "scheduled"
+          // so the next sweep retries. MiMo's inbox is async, so "wait for
+          // idle" maps to retry-on-next-sweep instead of a busy claim.
+          log.warn("schedule dispatch inbox.send failed, will retry next sweep", {
+            id: row.id,
+            cause: String(sendExit.cause),
+          })
+          yield* Effect.sync(() =>
+            Database.use((db) =>
+              db
+                .update(ScheduleTable)
+                .set({ state: "scheduled" })
+                .where(and(eq(ScheduleTable.id, row.id), eq(ScheduleTable.state, "dispatched")))
+                .run(),
+            ),
+          )
+          continue
         }
 
         if (row.kind === "every_seconds") {

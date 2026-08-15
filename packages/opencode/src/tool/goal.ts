@@ -16,8 +16,8 @@ import * as Tool from "./tool"
  */
 
 const parameters = z.object({
-  operation: z.enum(["create", "list", "complete", "cancel"]).describe(
-    "create: set/replace the active goal; list: inspect it; complete: mark satisfied; cancel: abandon",
+  operation: z.enum(["create", "list", "complete", "cancel", "resume"]).describe(
+    "create: set/replace the active goal; list: inspect it; complete: mark satisfied; cancel: abandon; resume: manually re-arm a disarmed/blocked goal (§4.8-8)",
   ),
   // create params
   description: z.string().optional().describe("Verifiable objective + success criteria. Required for operation=create."),
@@ -87,6 +87,30 @@ export const GoalTool = Tool.define(
               title: `Goal ${args.operation}: no active goal`,
               output: `No active goal for this session/agent — nothing to ${args.operation}.`,
               metadata: { error: "not_found" },
+            }
+          }
+
+          // resume — §4.8-8 manual resume: always authorized, clears
+          // blocked_code and re-arms the driver. This is the only path out of
+          // a judge-failed circuit breaker (§4.8-7).
+          if (args.operation === "resume") {
+            const resumeExit = yield* goal.resume(row.id, "manual").pipe(Effect.exit)
+            if (resumeExit._tag === "Failure") {
+              return {
+                title: `Goal resume: rejected`,
+                output:
+                  `Goal ${row.id} could not be re-armed (status=${row.status}` +
+                  `${row.blocked_code ? `, blocked=${row.blocked_code}` : ""}). ` +
+                  `Manual resume only applies to an active goal.`,
+                metadata: { error: "resume_rejected", id: row.id },
+              }
+            }
+            return {
+              title: `Goal resumed: ${row.id}`,
+              output:
+                `Goal ${row.id} re-armed${row.blocked_code ? ` (blocked_code=${row.blocked_code} cleared)` : ""}. ` +
+                `The driver will evaluate it at the next idle checkpoint.`,
+              metadata: { id: row.id },
             }
           }
 

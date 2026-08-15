@@ -16,6 +16,8 @@ Operations:
 - complete: mark the goal satisfied (status=completed, disarmed).
 - cancel: abandon the goal (status=abandoned, disarmed) — use when the user
   cancels or the goal proves impossible.
+- resume: manually re-arm a disarmed or blocked goal (clears blocked_code).
+  This is the only path out of a judge-failed circuit breaker.
 
 Notes:
 - One active goal per (session, agent); create replaces the description.
