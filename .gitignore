@@ -112,3 +112,6 @@ start-integrated.sh.bak.*
 # MiMo-Code local config (internal LLM proxy endpoints + env-name references)
 .mimocode/mimocode.jsonc
 .mimocode/plans/
+
+# Migration SQL files (pre-commit hook blocks *.sql as sensitive; verify before committing)
+packages/opencode/migration/**/*.sql
