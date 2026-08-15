@@ -33,7 +33,7 @@ import * as Option from "effect/Option"
 import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { ActorRegistry } from "@/actor/registry"
 import { Memory } from "@/memory"
-import { isRetryableTransientError } from "./retry"
+import { isRetryableTransientError, isRateLimitUnknown } from "./retry"
 
 const log = Log.create({ service: "llm" })
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
@@ -53,11 +53,20 @@ type Result = Awaited<ReturnType<typeof streamText>>
  * Auth errors (401/403), client errors (400, 404, 422), and user-
  * initiated aborts are NOT retryable.
  *
+ * NOTE: rate-limit / quota (HTTP 429) errors are deliberately EXCLUDED. This
+ * predicate gates the SILENT retry loop (stream(), max-mode) which uses
+ * sub-second exponential backoff. A TPM 429 means the per-minute token budget
+ * is exhausted — retrying at 0.5s/1s/2s lands every attempt in the SAME
+ * minute, fails again, and re-burns the full context in tokens. Those errors
+ * must instead bubble to the processor-level SessionRetry.policy, which now
+ * floors backoff at RATE_LIMIT_MIN_DELAY (~1 min) so the retry escapes the
+ * exhausted window. Network / 5xx / empty-SSE stay retryable here.
+ *
  * @deprecated Use `isRetryableTransientError` from `./retry` directly.
  * Kept as a 1-line wrapper to preserve the existing export name.
  */
 export function isTransientCapacityError(error: unknown): boolean {
-  return isRetryableTransientError(error)
+  return isRetryableTransientError(error) && !isRateLimitUnknown(error)
 }
 
 /**

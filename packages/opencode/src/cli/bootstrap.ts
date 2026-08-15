@@ -1,4 +1,4 @@
-import { AppRuntime } from "@/effect/app-runtime"
+import { AppRuntime, startBackgroundTasks } from "@/effect/app-runtime"
 import { InstanceBootstrap } from "../project/bootstrap"
 import { Instance } from "../project/instance"
 import { SessionCheckpoint } from "@/session/checkpoint"
@@ -9,7 +9,13 @@ const log = Log.create({ service: "cli.bootstrap" })
 export async function bootstrap<T>(directory: string, cb: () => Promise<T>) {
   return Instance.provide({
     directory,
-    init: () => AppRuntime.runPromise(InstanceBootstrap),
+    init: () =>
+      AppRuntime.runPromise(InstanceBootstrap).then(() => {
+        // Instance context is live here (ALS via Instance.provide) — safe to
+        // kick off background loops (bus subs / schedule dispatch / goal
+        // disarm / maintenance registration). Idempotent across instances.
+        startBackgroundTasks()
+      }),
     fn: async () => {
       try {
         return await cb()

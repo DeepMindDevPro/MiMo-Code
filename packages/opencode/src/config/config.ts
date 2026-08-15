@@ -253,6 +253,10 @@ const InfoSchema = Schema.Struct({
       reserved: Schema.optional(NonNegativeInt).annotate({
         description: "Token buffer for compaction. Leaves enough window to avoid overflow during compaction.",
       }),
+      output_reserve: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Override the output-token reservation subtracted from the model window when computing the usable context budget. By default, models with a large output limit (>50K) reserve the FULL max output (e.g. 131K for GLM-5.2) to stay safe on shared input+output windows. If you have verified via probe that your gateway enforces input and output limits independently, set this lower (e.g. 20000) to reclaim headroom.",
+      }),
     }),
   ),
   checkpoint: Schema.optional(

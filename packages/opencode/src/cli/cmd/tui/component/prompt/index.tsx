@@ -34,6 +34,7 @@ import { Locale } from "@/util"
 import { formatDuration } from "@/util/format"
 import { createColors, createFrames } from "../../ui/spinner.ts"
 import { useDialog } from "@tui/ui/dialog"
+import { DialogPermissionMode } from "../dialog-permission-mode"
 import { DialogProvider as DialogProviderConnect } from "../dialog-provider"
 import { DialogAlert } from "../../ui/dialog-alert"
 import { useToast } from "../../ui/toast"
@@ -117,6 +118,10 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const toast = useToast()
   const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
+  const harnessPhase = createMemo(() => {
+    const key = `${props.sessionID ?? ""}:main`
+    return sync.data.harness_phase?.[key]
+  })
   const history = usePromptHistory()
   const stash = usePromptStash()
   const command = useCommandDialog()
@@ -1524,24 +1529,29 @@ export function Prompt(props: PromptProps) {
                   e.preventDefault()
                   return
                 }
-                // §5.3 Shift+Tab cycles permission mode (default→acceptEdits→plan→auto→bypass)
+                // §5.3 Shift+Tab opens the permission mode selector popup
+                // (default→acceptEdits→plan→auto→bypass with descriptions);
+                // was a silent cycle before.
+                // NOTE: this only receives the key because agent_cycle_reverse's
+                // default binding is "none" — the global command-keybind
+                // dispatcher (dialog-command.tsx) runs BEFORE renderable
+                // handlers, so any shift+tab binding there would swallow it.
                 if (e.name === "tab" && e.shift) {
                   e.preventDefault()
+                  // While any dialog is open (incl. the selector itself), let
+                  // the dialog's own keyboard handler own the key — otherwise
+                  // this would dialog.replace on every press and reset the
+                  // user's highlight selection mid-navigation.
+                  if (dialog.stack.length > 0) return
                   if (route.data.type === "session") {
                     const sid = route.data.sessionID
-                    const MODE_CYCLE = ["default", "acceptEdits", "plan", "auto", "bypass"] as const
-                    const current = sync.data.permissionMode[sid] ?? "default"
-                    const idx = MODE_CYCLE.indexOf(current as (typeof MODE_CYCLE)[number])
-                    const next = MODE_CYCLE[(idx + 1) % MODE_CYCLE.length]
-                    try {
-                      await (sdk.fetch ?? fetch)(`${sdk.url}/permission/mode`, {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ sessionID: sid, mode: next }),
-                      })
-                    } catch {
-                      // fail-silent: mode just doesn't cycle
-                    }
+                    const current = (sync.data.permissionMode[sid] ?? "default") as
+                      | "default"
+                      | "acceptEdits"
+                      | "plan"
+                      | "auto"
+                      | "bypass"
+                    dialog.replace(() => <DialogPermissionMode sessionID={sid} current={current} />)
                   }
                   return
                 }
@@ -1795,6 +1805,11 @@ export function Prompt(props: PromptProps) {
                     <spinner color={spinnerDef().color} frames={spinnerDef().frames} interval={40} />
                   </Show>
                 </box>
+                <Show when={harnessPhase() && harnessPhase() !== "idle"}>
+                  <text fg={harnessPhase() === "dead" ? "red" : theme.textMuted}>
+                    {harnessPhase() === "maintenance" ? "◇" : harnessPhase() === "dead" ? "✕" : "●"}
+                  </text>
+                </Show>
                 {(() => {
                   const busyMessage = createMemo(() => {
                     const s = status()

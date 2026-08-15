@@ -2760,8 +2760,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   : 0
               if (mcPressure >= 1) {
                 const timeTrigger = SessionMicrocompact.shouldTriggerTimeBasedMC(msgs)
-                const contextTokens = lastFinished?.tokens.input
-                const smartTrigger = SessionMicrocompact.shouldTriggerSmartMC(msgs, contextTokens)
+                // Denominator fix: tokens.input counts only the NON-cached
+                // slice (typically a few hundred tokens once cache is warm),
+                // so the smart-MC pressure ratio exploded and fired from the
+                // first turn — pinning a real 10h session at ~20% of the 1M
+                // window while 4x headroom sat unused. Use real occupancy
+                // (all token buckets) so the ratio reflects the window.
+                const contextTokens = lastFinished
+                  ? SessionMicrocompact.realContextTokens(lastFinished.tokens)
+                  : undefined
+                const smartTrigger = SessionMicrocompact.shouldTriggerSmartMC(
+                  msgs,
+                  contextTokens,
+                  model.limit.context,
+                )
 
                 const shouldRun = timeTrigger.trigger || smartTrigger.trigger
                 if (shouldRun) {

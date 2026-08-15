@@ -27,8 +27,10 @@ export function Footer() {
   }
   const modeBadge = createMemo(() => {
     if (route.data.type !== "session") return null
-    const m = sync.data.permissionMode[route.data.sessionID]
-    if (!m) return null
+    // Always show a badge (un-set mode means server default). This gives the
+    // user a persistent visible indicator of the 5-mode system that Shift+Tab
+    // controls, instead of the badge appearing only after the first change.
+    const m = sync.data.permissionMode[route.data.sessionID] ?? "default"
     const color = (MODE_COLOR as Record<string, typeof theme.textMuted>)[m] ?? theme.textMuted
     return { label: m, color }
   })

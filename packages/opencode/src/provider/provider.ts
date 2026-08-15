@@ -138,6 +138,16 @@ export function isGLM52Family(providerID: string | undefined): boolean {
   return providerID === "glm52" || providerID === "glm52-gateway" || providerID === "glm52-jdcloud"
 }
 
+// v3.8 (2026-08-15): "glm52-jdcloud" is a DIRECT JD Cloud OpenAI-compatible
+// endpoint (pure Bearer auth) — it does NOT sit behind the internal proxy that
+// has the deterministic 800KB-body / max_tokens×body empty-SSE bugs. The proxy
+// mitigations in applyGlm52BodyTransform were applied to it unconditionally,
+// hard-capping a 1M-token context at ~800KB (~24% usage for CJK-heavy bodies)
+// and silently truncating hundreds of early messages mid-session.
+export function isGLM52Proxy(providerID: string | undefined): boolean {
+  return providerID === "glm52" || providerID === "glm52-gateway"
+}
+
 // P2 fix (glm52 empty-output remediation, consolidated): mirrors
 // applyGpt55BodyTransform. (1) Strip Anthropic-incompatible fields. (2) Inject
 // reasoning_effort (env CODEWHALE_REASONING_EFFORT, default "high") and ensure
@@ -146,7 +156,7 @@ export function isGLM52Family(providerID: string | undefined): boolean {
 // overrides with a static cap). The upstream proxy returns empty SSE when
 // max_tokens is too large relative to the request body size.
 // Exported so fetch wrapper + test suite share one implementation.
-export function applyGlm52BodyTransform(body: Record<string, any>): Record<string, any> {
+export function applyGlm52BodyTransform(body: Record<string, any>, providerID?: string): Record<string, any> {
   const stripped = stripGlm52Fields(body)
   // Detect Anthropic-native thinking (via @ai-sdk/anthropic).
   // The AI SDK serializes providerOptions.thinking into a top-level Anthropic
@@ -254,7 +264,18 @@ export function applyGlm52BodyTransform(body: Record<string, any>): Record<strin
   // when content contains multi-byte UTF-8 characters (Chinese, emoji, etc.).
   // This caused truncation to NOT trigger for 774KB bodies that appeared as
   // 654KB in .length, sending oversized requests that return empty SSE.
-  const bodyTruncateEnabled = process.env.GLM52_BODY_TRUNCATE !== "0"
+  // v3.8 (2026-08-15): jdcloud direct (1M-context GLM-5.2/5.3) gets a much
+  // higher target — 800KB ≈ only ~24% of a 1M-token window for CJK-heavy
+  // bodies and caused "[system notice: N earlier messages truncated]" at low
+  // usage. Default 2800KB (~70% of 1M tokens at ~2.8 bytes/token for CJK).
+  // Set GLM52_JDCLOUD_BODY_TARGET_KB=0 to disable body truncation for jdcloud
+  // entirely; set it to 800 to restore the old proxy behavior.
+  const jdcloudDirect = providerID === "glm52-jdcloud"
+  const jdTargetKB = Number(process.env.GLM52_JDCLOUD_BODY_TARGET_KB)
+  const jdcloudTargetKB = Number.isFinite(jdTargetKB) ? jdTargetKB : 2800
+  const bodyTruncateEnabled = jdcloudDirect
+    ? jdcloudTargetKB > 0
+    : process.env.GLM52_BODY_TRUNCATE !== "0"
   const utf8ByteLen = (s: string): number => {
     // Bun/Node: Buffer.byteLength is fastest. Fallback: TextEncoder.
     if (typeof Buffer !== "undefined") return Buffer.byteLength(s, "utf8")
@@ -262,7 +283,9 @@ export function applyGlm52BodyTransform(body: Record<string, any>): Record<strin
   }
   if (bodyTruncateEnabled && Array.isArray(stripped.messages)) {
     let bodySize = utf8ByteLen(JSON.stringify(stripped))
-    const TARGET_BYTES = 800 * 1024  // 800KB (upgraded from 700KB, 2026-08-01)
+    // Proxy: 800KB (verified safe on 2026-08-01 live API test).
+    // jdcloud direct: GLM52_JDCLOUD_BODY_TARGET_KB (default 2800KB).
+    const TARGET_BYTES = (jdcloudDirect ? jdcloudTargetKB : 800) * 1024
     if (bodySize > TARGET_BYTES) {
       const messages = stripped.messages as any[]
       // Never truncate system messages (index 0 if role=system)
@@ -320,14 +343,22 @@ export function applyGlm52BodyTransform(body: Record<string, any>): Record<strin
   // 41600→57600, +38%). The 60% cap below still protects against budget_tokens
   // exceeding totalCap for very large bodies.
   const envCap = Number(process.env.GLM52_MAX_TOKENS_CAP)
-  const totalCap = envCap > 0 ? envCap : (() => {
+  // v3.8 (2026-08-15): skip the proxy-specific dynamic cap for jdcloud direct
+  // unless an explicit GLM52_MAX_TOKENS_CAP override is set. The
+  // 185000-210*bodyKB formula was measured against the INTERNAL proxy; on the
+  // direct JD Cloud API it needlessly slashed output budgets for large
+  // 1M-context bodies (e.g. an 800KB body capped max_tokens to ~28K).
+  const totalCap = envCap > 0 ? envCap : (jdcloudDirect ? undefined : (() => {
     const bodyBytes = utf8ByteLen(JSON.stringify(stripped))
     const bodyKB = bodyBytes / 1024
     if (bodyKB < 150) return 131_072  // very small body: safe at full 131072
     if (bodyKB >= 750) return 8_000   // hard forbidden zone: minimize to survive
     const raw = (185_000 - bodyKB * 210) * 0.92  // 8% safety margin (v3.1: was 0.85)
     return Math.max(8_000, Math.min(131_072, Math.floor(raw)))
-  })()
+  })())
+  // v3.8: jdcloud direct without an explicit env cap — no proxy bug to work
+  // around, leave max_tokens/budget_tokens untouched.
+  if (totalCap === undefined) return stripped
   // Extract budget_tokens from thinking field (Anthropic protocol)
   const thinking = stripped.thinking
   let budgetTokens = (thinking && typeof thinking === "object"
@@ -2041,7 +2072,7 @@ const layer: Layer.Layer<
             try {
               const body = JSON.parse(opts.body as string)
               emptySseOriginalBody = body
-              const transformed = applyGlm52BodyTransform(body)
+              const transformed = applyGlm52BodyTransform(body, model.providerID)
               opts.body = JSON.stringify(transformed)
               glm52WireBody = opts.body as string
               // Dump the exact wire body so we can replay the empty-stream case
@@ -2160,7 +2191,7 @@ const layer: Layer.Layer<
                 if (model.providerID === "gpt55") {
                   retransformed = applyGpt55BodyTransform({ ...emptySseOriginalBody })
                 } else {
-                  retransformed = applyGlm52BodyTransform({ ...emptySseOriginalBody })
+                  retransformed = applyGlm52BodyTransform({ ...emptySseOriginalBody }, model.providerID)
                 }
                 const currentCap = typeof retransformed.max_tokens === "number" ? retransformed.max_tokens : 131_072
                 const degradedCap = Math.max(4_000, Math.floor(currentCap / Math.pow(2, emptySseRetries)))

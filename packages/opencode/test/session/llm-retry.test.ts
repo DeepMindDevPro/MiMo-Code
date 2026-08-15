@@ -14,10 +14,23 @@ describe("isTransientCapacityError", () => {
   })
 
   test("returns true for retryable HTTP statuses on a top-level Error", () => {
-    for (const status of [429, 500, 502, 503, 504, 529]) {
+    // 429 is deliberately EXCLUDED: rate-limit / TPM quota errors must not
+    // ride the sub-second silent retry loop (they land in the same minute
+    // window and re-burn the context). They are handled by the processor's
+    // SessionRetry.policy with the 60s RATE_LIMIT_MIN_DELAY floor instead.
+    for (const status of [500, 502, 503, 504, 529]) {
       const err = Object.assign(new Error("server"), { status })
       expect(isTransientCapacityError(err)).toBe(true)
     }
+  })
+
+  test("returns false for rate-limit (429) errors — routed to 60s backoff path", () => {
+    const byStatus = Object.assign(new Error("server"), { status: 429 })
+    expect(isTransientCapacityError(byStatus)).toBe(false)
+    const byMessage = Object.assign(new Error("too many requests"), { status: 503 })
+    expect(isTransientCapacityError(byMessage)).toBe(false)
+    const byTpmBody = new Error('{"error":{"cause":"tokens limit for minute"}}')
+    expect(isTransientCapacityError(byTpmBody)).toBe(false)
   })
 
   test("returns true for retryable HTTP status nested under .response", () => {

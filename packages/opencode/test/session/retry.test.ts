@@ -110,6 +110,101 @@ describe("session.retry.delay", () => {
     expect(SessionRetry.delay(1, error)).toBe(120000) // RETRY_MAX_DELAY_RETRY_AFTER
   })
 
+  describe("rate-limit (TPM 429) backoff floor", () => {
+    const tpmError = (headers?: Record<string, string>): MessageV2.APIError =>
+      new MessageV2.APIError({
+        message: "访问限制",
+        statusCode: 429,
+        isRetryable: true,
+        responseHeaders: headers,
+      }).toObject() as MessageV2.APIError
+
+    test("isRateLimitError detects statusCode 429", () => {
+      expect(SessionRetry.isRateLimitError(tpmError())).toBe(true)
+    })
+
+    test("isRateLimitError detects TPM body phrase", () => {
+      const e = new MessageV2.APIError({
+        message: '{"error":{"cause":"tokens limit for minute","code":429}}',
+        isRetryable: true,
+      }).toObject() as MessageV2.APIError
+      expect(SessionRetry.isRateLimitError(e)).toBe(true)
+    })
+
+    test("isRateLimitError is false for plain transient errors", () => {
+      const e = new MessageV2.APIError({
+        message: "boom",
+        statusCode: 503,
+        isRetryable: true,
+      }).toObject() as MessageV2.APIError
+      expect(SessionRetry.isRateLimitError(e)).toBe(false)
+    })
+
+    test("429 without retry-after is floored at the per-minute window", () => {
+      // TPM quota resets on the minute; a 2s exponential retry lands in the
+      // same minute and re-burns the context. First attempt must wait ~1 min.
+      const d = SessionRetry.delay(1, tpmError())
+      expect(d).toBeGreaterThanOrEqual(SessionRetry.RATE_LIMIT_MIN_DELAY * 0.9) // jitter ±10%
+      expect(d).toBeLessThanOrEqual(120000)
+    })
+
+    test("429 without retry-after stays >= 1 minute on every attempt", () => {
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        const d = SessionRetry.delay(attempt, tpmError())
+        expect(d).toBeGreaterThanOrEqual(SessionRetry.RATE_LIMIT_MIN_DELAY * 0.9)
+        expect(d).toBeLessThanOrEqual(120000)
+      }
+    })
+
+    test("honors an explicit retry-after that exceeds the floor", () => {
+      const d = SessionRetry.delay(1, tpmError({ "retry-after": "90" }))
+      expect(d).toBe(90000)
+    })
+
+    test("raises a short retry-after up to the per-minute floor", () => {
+      const d = SessionRetry.delay(1, tpmError({ "retry-after": "5" }))
+      expect(d).toBeGreaterThanOrEqual(SessionRetry.RATE_LIMIT_MIN_DELAY)
+    })
+
+    test("non-429 errors keep the original sub-minute backoff", () => {
+      const e = new MessageV2.APIError({
+        message: "boom",
+        statusCode: 503,
+        isRetryable: true,
+      }).toObject() as MessageV2.APIError
+      const d = SessionRetry.delay(1, e)
+      expect(d).toBeGreaterThanOrEqual(1800) // 2000 * 0.9 jitter
+      expect(d).toBeLessThanOrEqual(2200)
+    })
+  })
+
+  describe("isRateLimitUnknown (raw error detection)", () => {
+    test("detects statusCode 429 on a raw Error", () => {
+      const e = new Error("upstream error")
+      Object.defineProperty(e, "statusCode", { value: 429, enumerable: true })
+      expect(SessionRetry.isRateLimitUnknown(e)).toBe(true)
+    })
+
+    test("detects JD-Cloud TPM body text in message", () => {
+      const e = new Error('{"error":{"cause":"tokens limit for minute","message":"访问限制"}}')
+      expect(SessionRetry.isRateLimitUnknown(e)).toBe(true)
+    })
+
+    test("detects TPM text in responseBody", () => {
+      const e = new Error("non-retryable request failed")
+      Object.defineProperty(e, "responseBody", {
+        value: '{"error":{"cause":"tokens limit for minute"}}',
+        enumerable: true,
+      })
+      expect(SessionRetry.isRateLimitUnknown(e)).toBe(true)
+    })
+
+    test("rejects non-rate-limit errors", () => {
+      const e = new Error("empty-sse-stream: upstream 200 with 0 SSE bytes")
+      expect(SessionRetry.isRateLimitUnknown(e)).toBe(false)
+    })
+  })
+
   test("policy updates retry status and increments attempts", async () => {
     await using tmp = await tmpdir()
     await Instance.provide({

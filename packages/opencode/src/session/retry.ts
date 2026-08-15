@@ -21,11 +21,57 @@ export function isRateLimitMessage(message: string): boolean {
   )
 }
 
+/**
+ * True when an APIError indicates a rate-limit / quota condition (HTTP 429 or
+ * a quota-style message). Used by delay() to enforce RATE_LIMIT_MIN_DELAY so
+// per-minute token quotas (TPM) are not re-burned by 2s-spaced retries.
+ *
+ * The JD-Cloud GLM gateway signals TPM exhaustion with HTTP 429 and a body
+ * like {"error":{"cause":"tokens limit for minute","code":429,"message":"访问限制"}},
+ * so detection keys on statusCode and the quota phrases, not just the
+ * isRateLimitMessage English strings.
+ */
+export function isRateLimitError(error?: MessageV2.APIError): boolean {
+  if (!error) return false
+  if (error.data.statusCode === 429) return true
+  const msg = typeof error.data.message === "string" ? error.data.message : ""
+  if (isRateLimitMessage(msg)) return true
+  const lower = msg.toLowerCase()
+  return lower.includes("tokens limit") || lower.includes("quota") || lower.includes("访问限制")
+}
+
+/**
+ * Rate-limit detection for RAW unknown errors (before they are normalized
+ * into MessageV2.APIError). Same detection logic as isRateLimitError, but
+ * inspects the shapes the AI SDK / fetch layer actually throw: APICallError
+ * carries .statusCode, some providers nest it under .status / .response.status,
+ * and the JD-Cloud gateway's TPM message may appear in .message or in the
+ * serialized .responseBody.
+ */
+export function isRateLimitUnknown(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const status =
+    (error as { status?: number }).status ??
+    (error as { statusCode?: number }).statusCode ??
+    (error as { response?: { status?: number } }).response?.status
+  if (status === 429) return true
+  const msg = `${error.message} ${typeof (error as { responseBody?: unknown }).responseBody === "string" ? ((error as { responseBody?: unknown }).responseBody as string) : ""}`
+  return isRateLimitMessage(msg) || /tokens limit|quota|访问限制/.test(msg.toLowerCase())
+}
+
 export const RETRY_INITIAL_DELAY = 2000
 export const RETRY_BACKOFF_FACTOR = 2
 export const RETRY_MAX_DELAY_NO_HEADERS = 30_000 // 30 seconds
 export const RETRY_MAX_DELAY = 2_147_483_647 // max 32-bit signed integer for setTimeout
 const RETRY_MAX_DELAY_RETRY_AFTER = 120_000 // 2 minutes — reasonable cap for retry-after headers
+
+// Rate-limit backoff floor. Measured: the JD-Cloud GLM gateway returns HTTP 429
+// with cause "tokens limit for minute" (a per-minute TOKEN budget, TPM). With
+// the default 2s exponential backoff, every retry lands in the SAME minute,
+// fails again, and re-burns the full context in tokens — a self-reinforcing
+// loop that exhausts retries while burning quota. Since TPM windows reset on
+// the minute, the first retry must wait ~a full minute to have any chance.
+export const RATE_LIMIT_MIN_DELAY = 60_000 // 1 minute — per-minute quota windows
 
 /**
  * Maximum retry attempts at the processor level (SessionRetry.policy).
@@ -178,6 +224,51 @@ function withJitter(ms: number): number {
 }
 
 export function delay(attempt: number, error?: MessageV2.APIError) {
+  // Rate-limit (HTTP 429 / quota) errors get a per-minute backoff floor.
+  // Measured on the JD-Cloud GLM gateway: 429 means the per-minute token
+  // budget is exhausted. Standard 2s exponential backoff lands every retry in
+  // the SAME minute, fails again, and re-burns the entire context in tokens —
+  // a self-reinforcing loop that exhausts all retries while the quota never
+  // recovers. TPM windows reset on the minute, so the first retry must wait
+  // ~a full minute. Honor an explicit retry-after header first (it is the
+  // server telling us exactly when to return), otherwise floor at
+  // RATE_LIMIT_MIN_DELAY so each attempt lands in a fresh minute window.
+  const rateLimited = isRateLimitError(error)
+  if (error && rateLimited) {
+    const headers = error.data.responseHeaders
+    if (headers) {
+      const retryAfterMs = headers["retry-after-ms"]
+      if (retryAfterMs) {
+        const parsedMs = Number.parseFloat(retryAfterMs)
+        if (!Number.isNaN(parsedMs)) {
+          return cap(Math.max(parsedMs, RATE_LIMIT_MIN_DELAY), RETRY_MAX_DELAY_RETRY_AFTER)
+        }
+      }
+
+      const retryAfter = headers["retry-after"]
+      if (retryAfter) {
+        const parsedSeconds = Number.parseFloat(retryAfter)
+        if (!Number.isNaN(parsedSeconds)) {
+          return cap(Math.max(Math.ceil(parsedSeconds * 1000), RATE_LIMIT_MIN_DELAY), RETRY_MAX_DELAY_RETRY_AFTER)
+        }
+        const parsed = Date.parse(retryAfter) - Date.now()
+        if (!Number.isNaN(parsed) && parsed > 0) {
+          return cap(Math.max(Math.ceil(parsed), RATE_LIMIT_MIN_DELAY), RETRY_MAX_DELAY_RETRY_AFTER)
+        }
+      }
+    }
+
+    // No usable retry-after: exponential backoff, but floored at one minute so
+    // the retry escapes the exhausted TPM window. Cap at 2 minutes (the
+    // retry-after cap) rather than the 30s no-header cap, because a quota
+    // window genuinely needs more than 30s to refill.
+    const base = Math.min(
+      Math.max(RETRY_INITIAL_DELAY * Math.pow(RETRY_BACKOFF_FACTOR, attempt - 1), RATE_LIMIT_MIN_DELAY),
+      RETRY_MAX_DELAY_RETRY_AFTER,
+    )
+    return cap(withJitter(base), RETRY_MAX_DELAY_RETRY_AFTER)
+  }
+
   if (error) {
     const headers = error.data.responseHeaders
     if (headers) {

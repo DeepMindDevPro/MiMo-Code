@@ -33,6 +33,11 @@ const TIME_BASED_MC_CONFIG = {
   keepRecent: 5,
   minToolsThreshold: 15,
   maxTokensPerTool: 2000,
+  /**
+   * Base context-pressure threshold (%) for smart MC on small/medium windows.
+   * Large windows are scaled by pressureThresholdPercent(windowTokens).
+   */
+  pressureThresholdPercent: 30,
 }
 
 export interface MicrocompactInput {
@@ -59,6 +64,7 @@ export function shouldTriggerTimeBasedMC(messages: MessageV2.WithParts[]): { tri
 export function shouldTriggerSmartMC(
   messages: MessageV2.WithParts[],
   contextTokens?: number,
+  windowTokens?: number,
 ): { trigger: boolean; reason: string; savings: number } {
   if (!TIME_BASED_MC_CONFIG.enabled) return { trigger: false, reason: "disabled", savings: 0 }
 
@@ -91,7 +97,7 @@ export function shouldTriggerSmartMC(
       contextTokens) * 100
     : 0
 
-  if (tooLargeTools.length >= 5 || contextPressure > 30) {
+  if (tooLargeTools.length >= 5 || contextPressure > pressureThresholdPercent(windowTokens)) {
     return {
       trigger: true,
       reason: tooLargeTools.length >= 5 ? "large_outputs" : "high_context_pressure",
@@ -100,6 +106,45 @@ export function shouldTriggerSmartMC(
   }
 
   return { trigger: false, reason: "within_threshold", savings }
+}
+
+/**
+ * Context-pressure threshold (%) that triggers smart microcompact, scaled by
+ * the model's context window. The legacy flat 30% was tuned for small-window
+ * models where freeing tool outputs is genuinely valuable. On 1M-window models
+ * (GLM-5.2/GPT-5.6) it fired far too eagerly — measured: sessions plateaued at
+ * ~20% window usage for 10+ hours while the window still held 4x headroom,
+ * forcing the model to re-read cleared files (double token cost + TPM burn)
+ * and to hallucinate "context truncation". Raising the threshold on large
+ * windows keeps working memory intact until pressure is real. The caller
+ * already gates smart MC behind pressureLevel >= 1 (>=50% of usable window),
+ * so this only tunes behavior within "pressure is real" territory.
+ */
+export function pressureThresholdPercent(windowTokens?: number): number {
+  if (windowTokens === undefined) return TIME_BASED_MC_CONFIG.pressureThresholdPercent
+  if (windowTokens <= 250_000) return TIME_BASED_MC_CONFIG.pressureThresholdPercent
+  if (windowTokens <= 500_000) return 40
+  return 50
+}
+
+/**
+ * Real context occupancy of the last finished turn. Use this — NOT
+ * `tokens.input` — as the denominator for any context-pressure ratio.
+ *
+ * Why: `tokens.input` reports only the NON-cached portion of the request.
+ * With prompt caching warm it is typically a few hundred tokens while the
+ * true window occupancy is input + cache.read + cache.write (+ output and
+ * reasoning). Measured on a 10h GLM-5.2 session: tokens.input hovered at
+ * 400–1000 while real occupancy sat at ~200K — a ~300x underestimate that
+ * made every "X / contextTokens" pressure ratio explode and fire cleaners
+ * from the very first turn. This mirrors the count formula used by
+ * overflow.isOverflow / overflow.pressureLevel so all pressure signals agree.
+ */
+export function realContextTokens(tokens: MessageV2.Assistant["tokens"]): number {
+  return (
+    tokens.total ||
+    tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write
+  )
 }
 
 export function getLastAssistantTimestamp(messages: MessageV2.WithParts[]): number | undefined {

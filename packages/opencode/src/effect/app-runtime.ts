@@ -60,7 +60,7 @@ import { WorkflowRuntime } from "@/workflow/runtime"
 import { History } from "@/history"
 import { Memory } from "@/memory"
 import * as BashInteractive from "@/tool/bash-interactive"
-import { HarnessLoop, productionRunLoopLayer, productionHasPendingLayer, startBusSubscriptions, startupCompensationScan, layer as harnessLoopLayer } from "@/session/harness-loop"
+import { HarnessLoop, productionRunLoopLayer, productionHasPendingLayer, productionHarnessConfigLayer, startBusSubscriptions, startupCompensationScan, layer as harnessLoopLayer } from "@/session/harness-loop"
 import { MaintenanceTaskRegistry, layer as maintenanceTaskLayer } from "@/session/maintenance-task"
 import { registerBuiltinMaintenanceTasks } from "@/session/maintenance-builtin"
 import { Service as Schedule, defaultLayer as scheduleDefaultLayer, startDispatchLoop } from "@/schedule/schedule"
@@ -131,6 +131,7 @@ export const AppLayer = Layer.suspend(() =>
     History.defaultLayer,
     productionRunLoopLayer,
     productionHasPendingLayer,
+    productionHarnessConfigLayer,
     maintenanceTaskLayer,
     harnessLoopLayer,
     scheduleDefaultLayer,
@@ -168,23 +169,36 @@ export const AppRuntime: Runtime = {
   dispose: () => rt.dispose(),
 }
 
-// Start HarnessLoop bus subscriptions (ExternalTrigger → wake + InboxArrived → wake).
-// Fire-and-forget — the forked fibers live in the runtime scope. Errors during
-// startup are logged but don't block the server from starting.
-AppRuntime.runPromise(startBusSubscriptions).catch((e) =>
-  console.error("[harness] startBusSubscriptions failed:", e),
-)
-AppRuntime.runPromise(startupCompensationScan).catch((e) =>
-  console.error("[harness] startupCompensationScan failed:", e),
-)
-AppRuntime.runPromise(startDispatchLoop).catch((e) =>
-  console.error("[schedule] startDispatchLoop failed:", e),
-)
-AppRuntime.runPromise(GoalService.use((g) => g.disarmOnCrash())).catch((e) =>
-  console.error("[goal] disarmOnCrash failed:", e),
-)
-// P1.2 (§4.5): register built-in maintenance tasks (compaction / checkpoint /
-// schedule-dispatch) into the registry consumed by HarnessLoop's maintenance phase.
-AppRuntime.runPromise(registerBuiltinMaintenanceTasks).catch((e) =>
-  console.error("[maintenance] registerBuiltinMaintenanceTasks failed:", e),
-)
+// Background startup tasks (bus subscriptions, compensation scan, schedule
+// dispatch loop, goal crash-disarm, maintenance task registration).
+//
+// IMPORTANT: these must NOT run at module load. AppLayer's construction reads
+// instance-scoped services (e.g. Sandbox layer resolves Config at build time),
+// which requires the AsyncLocalStorage instance context that only exists
+// inside `Instance.provide` (i.e. after `bootstrap()`). Starting them at
+// module-load time builds AppLayer in a bare context and fails every task
+// with `No context found for instance`. The CLI/server bootstrap calls this
+// once the runtime is ready; fire-and-forget — forked fibers live in the
+// runtime scope and errors are logged without blocking startup.
+let backgroundTasksStarted = false
+export function startBackgroundTasks() {
+  if (backgroundTasksStarted) return
+  backgroundTasksStarted = true
+  AppRuntime.runPromise(startBusSubscriptions).catch((e) =>
+    console.error("[harness] startBusSubscriptions failed:", e),
+  )
+  AppRuntime.runPromise(startupCompensationScan).catch((e) =>
+    console.error("[harness] startupCompensationScan failed:", e),
+  )
+  AppRuntime.runPromise(startDispatchLoop).catch((e) =>
+    console.error("[schedule] startDispatchLoop failed:", e),
+  )
+  AppRuntime.runPromise(GoalService.use((g) => g.disarmOnCrash())).catch((e) =>
+    console.error("[goal] disarmOnCrash failed:", e),
+  )
+  // P1.2 (§4.5): register built-in maintenance tasks (compaction / checkpoint /
+  // schedule-dispatch) into the registry consumed by HarnessLoop's maintenance phase.
+  AppRuntime.runPromise(registerBuiltinMaintenanceTasks).catch((e) =>
+    console.error("[maintenance] registerBuiltinMaintenanceTasks failed:", e),
+  )
+}

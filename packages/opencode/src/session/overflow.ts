@@ -56,12 +56,21 @@ export function usable(input: {
     input.recentOutput !== undefined
       ? Math.max(OUTPUT_CAP_MIN, Math.min(input.recentOutput * 2, maxOutput))
       : maxOutput
+  // Explicit user override (compaction.output_reserve) wins over every
+  // heuristic below. It exists because the safe default for large-output
+  // models is to reserve the FULL maxOutput (e.g. 131K for GLM-5.2) to avoid
+  // API 400 on shared input+output windows — but that is only necessary when
+  // the gateway actually enforces the limit on the combined window. Once a
+  // user has probed their gateway and confirmed input/output are enforced
+  // independently, they can lower this to reclaim real headroom without us
+  // silently loosening a safety margin that other providers depend on.
   const outputReserve =
-    maxOutput > LARGE_OUTPUT_THRESHOLD
+    input.cfg.compaction?.output_reserve ??
+    (maxOutput > LARGE_OUTPUT_THRESHOLD
       ? input.model.limit.input
         ? dynamicReserve
         : maxOutput
-      : Math.min(maxOutput, OUTPUT_CAP_MIN)
+      : Math.min(maxOutput, OUTPUT_CAP_MIN))
 
   return input.model.limit.input
     ? Math.max(0, input.model.limit.input - outputReserve - reserved)

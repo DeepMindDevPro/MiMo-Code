@@ -657,4 +657,47 @@ describe("usable", () => {
     const below = { input: 848_927, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } as any
     expect(isOverflow({ cfg, tokens: below, model })).toBe(false)
   })
+
+  describe("compaction.output_reserve override", () => {
+    const glm = (): Provider.Model => ({
+      ...createModel({ context: 1_000_000, output: 131_072 }),
+      id: ModelID.make("glm-5.2"),
+      providerID: ProviderID.make("glm52"),
+    })
+
+    test("reclaims the full reserve minus the override (measured GLM case)", () => {
+      // GLM gateway enforces input and output independently (probe-verified),
+      // so the conservative 131K reserve is pure safety margin. Override to
+      // 20K: usable = 1M - 20K - 20K = 960K (was 848,928) → +111K headroom.
+      const cfg = { compaction: { output_reserve: 20_000 } } as any
+      expect(usable({ cfg, model: glm() })).toBe(1_000_000 - 20_000 - 20_000)
+    })
+
+    test("override also wins on models with limit.input set", () => {
+      const model = createModel({ context: 1_050_000, input: 922_000, output: 128_000 })
+      const cfg = { compaction: { output_reserve: 20_000, reserved: 32_000 } } as any
+      expect(usable({ cfg, model })).toBe(922_000 - 20_000 - 32_000)
+    })
+
+    test("override is NOT affected by recentOutput shrinking", () => {
+      // An explicit operator decision must stay stable turn-to-turn; only the
+      // default dynamic reserve reacts to recent output size.
+      const cfg = { compaction: { output_reserve: 20_000 } } as any
+      expect(usable({ cfg, model: glm(), recentOutput: 120_000 })).toBe(960_000)
+      expect(usable({ cfg, model: glm(), recentOutput: 1_000 })).toBe(960_000)
+    })
+
+    test("isOverflow boundary follows the override", () => {
+      const cfg = { compaction: { output_reserve: 20_000 } } as any
+      const at = { input: 960_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } as any
+      expect(isOverflow({ cfg, tokens: at, model: glm() })).toBe(true)
+      const below = { input: 959_999, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } as any
+      expect(isOverflow({ cfg, tokens: below, model: glm() })).toBe(false)
+    })
+
+    test("default behavior unchanged when override is absent", () => {
+      const cfg = { compaction: {} } as any
+      expect(usable({ cfg, model: glm() })).toBe(848_928)
+    })
+  })
 })

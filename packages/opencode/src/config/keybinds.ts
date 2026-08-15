@@ -61,7 +61,12 @@ const KeybindsSchema = Schema.Struct({
   command_list: keybind("ctrl+p", "List available commands"),
   agent_list: keybind("<leader>a", "List agents"),
   agent_cycle: keybind("tab", "Next agent"),
-  agent_cycle_reverse: keybind("shift+tab", "Previous agent"),
+  // Shift+Tab is intentionally left unbound for reverse agent cycling: it is
+  // reserved for the permission-mode selector (prompt/index.tsx onKeyDown).
+  // The global command-keybind dispatcher (dialog-command.tsx) runs before
+  // renderable handlers, so binding shift+tab here would swallow the key and
+  // the permission-mode popup could never open.
+  agent_cycle_reverse: keybind("none", "Previous agent"),
   variant_cycle: keybind("ctrl+t", "Cycle model variants"),
   variant_list: keybind("none", "List model variants"),
   input_clear: keybind("ctrl+c", "Clear input field"),

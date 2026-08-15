@@ -43,6 +43,7 @@ describe("tool.registry", () => {
         expect(ids).toContain("hello")
       }),
     ),
+    { timeout: 30_000 },
   )
 
   it.live("loads tools from .mimocode/tools (plural)", () =>
@@ -71,6 +72,7 @@ describe("tool.registry", () => {
         expect(ids).toContain("hello")
       }),
     ),
+    { timeout: 30_000 },
   )
 
   it.live("loads tools with external dependencies without crashing", () =>

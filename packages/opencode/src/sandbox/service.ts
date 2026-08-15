@@ -68,8 +68,15 @@ function convertConfig(config: ConfigSandbox.Info, cwd: string): SandboxRuntimeC
 }
 export const layer = Layer.effect(SandboxService, Effect.gen(function* () {
   const cfgSvc = yield* ConfigService.Service
-  const cfg = yield* cfgSvc.get()
-  const sandboxCfg = ConfigPermission.sandboxConfig(cfg.permission)
+  // Defensive: building this layer must not hard-fail when no instance
+  // context exists (cold builds of AppLayer outside `Instance.provide`).
+  // `Config.get` is instance-scoped (InstanceState → Instance.current); with
+  // no AsyncLocalStorage store it throws NotFound. Degrade to sandbox-disabled
+  // (fail-open) in that case — instance-scoped callers rebuild with a real
+  // context and pick up the actual config.
+  const cfgExit = yield* cfgSvc.get().pipe(Effect.exit)
+  const cfg = cfgExit._tag === "Success" ? cfgExit.value : undefined
+  const sandboxCfg = cfg ? ConfigPermission.sandboxConfig(cfg.permission) : undefined
   const config: ConfigSandbox.Info = sandboxCfg ?? { enabled: false, failIfUnavailable: false }
   let initialized = false
 

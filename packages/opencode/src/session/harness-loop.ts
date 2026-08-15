@@ -1,11 +1,12 @@
-import { Context, Effect, Layer, Ref, Exit, Clock, Fiber, Stream } from "effect"
+import { Context, Effect, Layer, Ref, Exit, Clock, Fiber, Stream, Option } from "effect"
 import { Bus } from "@/bus"
 import { SessionID } from "@/session/schema"
 import { HarnessPhaseChanged, WakeLatched, ExternalTrigger } from "./harness-events"
 import { InboxArrived } from "@/actor/events"
 import { MaintenanceTaskRegistry } from "./maintenance-task"
 import { GoalCheckpoint, runIfProvided } from "./harness-goal"
-import { sessionPromptRef } from "@/inbox/inbox-ref"
+import { sessionPromptRef, inboxServiceRef } from "@/inbox/inbox-ref"
+import { ActorRegistry } from "@/actor/registry"
 import { Database, eq, and, isNull, sql } from "@/storage"
 import { InboxTable } from "@/inbox/inbox.sql"
 
@@ -24,10 +25,28 @@ import { InboxTable } from "@/inbox/inbox.sql"
  * startup compensation scan (§4.5) land with T5/P2 (needs claimed_at).
  */
 
-const CIRCUIT_BREAKER_THRESHOLD = 10
-const HEALTH_CHECK_BASE_MS = 60_000
-const HEALTH_CHECK_CAP_MS = 16 * 60_000
-const WAKE_SOURCES_MAX = 100
+/**
+ * Injectable timing/limits config so tests can drive the health-check backoff
+ * and circuit breaker without waiting 60s. Production values: base=60s,
+ * cap=16min, threshold=10, wakeSources=100.
+ */
+export interface HarnessConfig {
+  readonly circuitBreakerThreshold: number
+  readonly healthCheckBaseMs: number
+  readonly healthCheckCapMs: number
+  readonly wakeSourcesMax: number
+}
+
+export class HarnessConfigService extends Context.Service<HarnessConfigService, HarnessConfig>()(
+  "@opencode/HarnessConfig",
+) {}
+
+export const productionHarnessConfigLayer = Layer.succeed(HarnessConfigService, {
+  circuitBreakerThreshold: 10,
+  healthCheckBaseMs: 60_000,
+  healthCheckCapMs: 16 * 60_000,
+  wakeSourcesMax: 100,
+})
 
 /** Harness agent IDs — InboxArrived subscription only wakes these. */
 const HARNESS_ACTORS = new Set(["main", "webhook", "initializer", "coding"])
@@ -121,6 +140,11 @@ const phaseEvt = (input: { sessionID: SessionID; agentID: string }, phase: Phase
 
 export const layer = Layer.effect(HarnessLoop, Effect.gen(function* () {
   const entriesRef = yield* Ref.make<Map<string, HarnessEntry>>(new Map())
+  const cfg = yield* Effect.serviceOption(HarnessConfigService)
+  const config: HarnessConfig = Option.match(cfg, {
+    onNone: () => ({ circuitBreakerThreshold: 10, healthCheckBaseMs: 60_000, healthCheckCapMs: 16 * 60_000, wakeSourcesMax: 100 }),
+    onSome: (c) => c,
+  })
   // P2+.3 (§4.8-2): optional goal idle-checkpoint. Resolved via
   // serviceOption so compositions without the goal wiring (existing tests,
   // minimal setups) stay valid — absent simply means no goal continuation.
@@ -142,7 +166,7 @@ export const layer = Layer.effect(HarnessLoop, Effect.gen(function* () {
     return Effect.gen(function* () {
       const entry = yield* getEntry(input.sessionID, input.agentID)
       entry.wakeSources.push(input.source)
-      if (entry.wakeSources.length > WAKE_SOURCES_MAX) entry.wakeSources.shift()
+      if (entry.wakeSources.length > config.wakeSourcesMax) entry.wakeSources.shift()
       switch (entry.phase) {
         case "idle": {
           // trigger wake: fork kick directly. Do NOT latch — the trigger is
@@ -200,7 +224,7 @@ export const layer = Layer.effect(HarnessLoop, Effect.gen(function* () {
           entry.consecutiveFailures = 0
         } else {
           entry.consecutiveFailures += 1
-          if (entry.consecutiveFailures >= CIRCUIT_BREAKER_THRESHOLD) {
+            if (entry.consecutiveFailures >= config.circuitBreakerThreshold) {
             entry.phase = "dead"
             entry.fiber = null
             yield* phaseEvt(input, "dead", "circuit_breaker")
@@ -251,7 +275,7 @@ export const layer = Layer.effect(HarnessLoop, Effect.gen(function* () {
   function healthCheck(input: WakeInput): HEff {
     return Effect.gen(function* () {
       const runLoop = yield* RunLoop
-      let delay = HEALTH_CHECK_BASE_MS
+      let delay = config.healthCheckBaseMs
       while (true) {
         yield* Effect.sleep(delay)
         const store = yield* Ref.get(entriesRef)
@@ -269,7 +293,7 @@ export const layer = Layer.effect(HarnessLoop, Effect.gen(function* () {
           }
           return
         }
-        delay = Math.min(delay * 2, HEALTH_CHECK_CAP_MS)
+        delay = Math.min(delay * 2, config.healthCheckCapMs)
       }
     })
   }
@@ -296,19 +320,28 @@ export const layer = Layer.effect(HarnessLoop, Effect.gen(function* () {
  * needing to resolve RunLoop/HasPending as layer-level deps). Production
  * startup calls this after the HarnessLoop + Bus layers are built.
  *
- * Step 5 (ExternalTrigger): wake is called BEFORE any inbox.send that might
- * fire InboxArrived — and even if they race, both wake the same 'webhook'
- * agent, so pendingAgentID is stable. The payload is carried as the turn's
- * message field (the runLoop receives it as input.message).
+ * Step 5 (ExternalTrigger): the payload is FIRST landed durably in the
+ * webhook actor's inbox (get-or-create the actor — session creation only
+ * registers "main", and Inbox.send's ESRCH check requires the receiver row).
+ * kick()'s R2 hasPending gate counts unclaimed inbox rows — without this row
+ * the wake is skipped and the trigger is silently lost. The send itself
+ * publishes InboxArrived, which the step-6 subscription below turns into the
+ * actual wake (HarnessLoop is the sole wake coordinator). A direct wake is
+ * kept ONLY as a fallback for when the durable path is unavailable (inbox
+ * service not wired / send failed) — the payload then rides input.message.
  *
  * Step 6 (InboxArrived): HarnessLoop becomes the sole wake coordinator —
  * inbox.send() publishes InboxArrived, and this subscription is the single
  * entry point for inbox-driven wakes. Non-harness actors are filtered out.
  */
-export const startBusSubscriptions: Effect.Effect<void, never, HarnessLoop | Bus.Service> =
-  Effect.gen(function* () {
+export const startBusSubscriptions: Effect.Effect<
+  void,
+  never,
+  HarnessLoop | Bus.Service | ActorRegistry.Service
+> = Effect.gen(function* () {
     const harness = yield* HarnessLoop
     const bus = yield* Bus.Service
+    const actorReg = yield* ActorRegistry.Service
 
     yield* Effect.forkDetach(
       bus.subscribe(ExternalTrigger).pipe(
@@ -323,6 +356,57 @@ export const startBusSubscriptions: Effect.Effect<void, never, HarnessLoop | Bus
               branch: p.branch,
               commitSha: p.commitSha,
             })
+            // FIX: durable inbox landing BEFORE any wake. hasPending (R2)
+            // counts unclaimed InboxTable rows for the receiver — a bare
+            // wake with no row is skipped and the trigger lost.
+            const inboxSvc = inboxServiceRef.current
+            let landed = false
+            if (inboxSvc) {
+              // ESRCH (B3): get-or-create the webhook actor. Session create
+              // only registers "main"; the webhook actor is a harness-native
+              // receiver (restricted locked agent, §4.6 R1).
+              const existing = yield* actorReg.get(p.sessionID, "webhook")
+              if (!existing) {
+                yield* actorReg
+                  .register({
+                    sessionID: p.sessionID,
+                    actorID: "webhook",
+                    mode: "main",
+                    parentActorID: undefined,
+                    agent: "webhook",
+                    description: "webhook agent (external trigger receiver)",
+                    contextMode: "full",
+                    contextWatermark: undefined,
+                    background: false,
+                    lifecycle: "persistent",
+                    tools: "INHERIT",
+                  })
+                  .pipe(Effect.ignore)
+              }
+              const sendExit = yield* inboxSvc
+                .send({
+                  receiverSessionID: p.sessionID,
+                  receiverActorID: "webhook",
+                  content: msg,
+                  type: "external_trigger",
+                  target: "next-turn",
+                })
+                .pipe(Effect.exit)
+              if (Exit.isSuccess(sendExit)) {
+                landed = true
+              } else {
+                yield* Effect.logError("ExternalTrigger inbox.send failed", {
+                  cause: String(sendExit.cause),
+                  sessionID: p.sessionID,
+                })
+              }
+            } else {
+              yield* Effect.logWarning(
+                "ExternalTrigger: inbox service unavailable — falling back to direct wake",
+                { sessionID: p.sessionID },
+              )
+            }
+            if (landed) return // InboxArrived subscription performs the wake.
             const exit = yield* harness
               .wake({
                 sessionID: p.sessionID,
