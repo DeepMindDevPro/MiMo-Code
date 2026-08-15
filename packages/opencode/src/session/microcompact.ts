@@ -77,12 +77,18 @@ export function shouldTriggerSmartMC(
     return outputSize > TIME_BASED_MC_CONFIG.maxTokensPerTool * 4
   })
 
+  // Dimension fix (GLM-5.2 1M-window tuning): tool outputs are measured in
+  // CHARS while contextTokens is a TOKEN count — mixing the two inflated
+  // pressure ~4x for English text (threshold 30 fired at ~8% real usage).
+  // Convert chars to estimated tokens (~4 chars/token) before dividing.
   const contextPressure = contextTokens
     ? (compactable.reduce((acc, t) => {
         if (t.state.status !== "completed") return acc
         const outputSize = typeof t.state.output === "string" ? t.state.output.length : 100
         return acc + outputSize
-      }, 0) / contextTokens) * 100
+      }, 0) /
+      4 /
+      contextTokens) * 100
     : 0
 
   if (tooLargeTools.length >= 5 || contextPressure > 30) {

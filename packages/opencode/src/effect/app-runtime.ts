@@ -60,6 +60,12 @@ import { WorkflowRuntime } from "@/workflow/runtime"
 import { History } from "@/history"
 import { Memory } from "@/memory"
 import * as BashInteractive from "@/tool/bash-interactive"
+import { HarnessLoop, productionRunLoopLayer, productionHasPendingLayer, startBusSubscriptions, startupCompensationScan, layer as harnessLoopLayer } from "@/session/harness-loop"
+import { MaintenanceTaskRegistry, layer as maintenanceTaskLayer } from "@/session/maintenance-task"
+import { registerBuiltinMaintenanceTasks } from "@/session/maintenance-builtin"
+import { Service as Schedule, defaultLayer as scheduleDefaultLayer, startDispatchLoop } from "@/schedule/schedule"
+import { Service as GoalService, defaultLayer as goalDefaultLayer } from "@/goal/goal"
+import { defaultLayer as goalCheckpointDefaultLayer } from "@/session/harness-goal"
 import { memoMap } from "./memo-map"
 
 // Wrapped in Layer.suspend so the cross-module `.defaultLayer` reads defer to
@@ -123,6 +129,16 @@ export const AppLayer = Layer.suspend(() =>
     WorkflowRuntime.defaultLayer,
     Memory.defaultLayer,
     History.defaultLayer,
+    productionRunLoopLayer,
+    productionHasPendingLayer,
+    maintenanceTaskLayer,
+    harnessLoopLayer,
+    scheduleDefaultLayer,
+    goalDefaultLayer,
+    // P2+.3: goal idle-checkpoint (goal-round continuation, §4.8) — the
+    // harness-loop resolves it via serviceOption; merging it here activates
+    // production goal continuation.
+    goalCheckpointDefaultLayer,
   ).pipe(
     Layer.provideMerge(Observability.layer),
     Layer.provideMerge(BashInteractive.defaultLayer),
@@ -151,3 +167,24 @@ export const AppRuntime: Runtime = {
   },
   dispose: () => rt.dispose(),
 }
+
+// Start HarnessLoop bus subscriptions (ExternalTrigger → wake + InboxArrived → wake).
+// Fire-and-forget — the forked fibers live in the runtime scope. Errors during
+// startup are logged but don't block the server from starting.
+AppRuntime.runPromise(startBusSubscriptions).catch((e) =>
+  console.error("[harness] startBusSubscriptions failed:", e),
+)
+AppRuntime.runPromise(startupCompensationScan).catch((e) =>
+  console.error("[harness] startupCompensationScan failed:", e),
+)
+AppRuntime.runPromise(startDispatchLoop).catch((e) =>
+  console.error("[schedule] startDispatchLoop failed:", e),
+)
+AppRuntime.runPromise(GoalService.use((g) => g.disarmOnCrash())).catch((e) =>
+  console.error("[goal] disarmOnCrash failed:", e),
+)
+// P1.2 (§4.5): register built-in maintenance tasks (compaction / checkpoint /
+// schedule-dispatch) into the registry consumed by HarnessLoop's maintenance phase.
+AppRuntime.runPromise(registerBuiltinMaintenanceTasks).catch((e) =>
+  console.error("[maintenance] registerBuiltinMaintenanceTasks failed:", e),
+)

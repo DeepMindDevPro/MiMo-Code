@@ -134,11 +134,9 @@ export const make = <A, E = never>(
                           typeof err?.message === "string" &&
                           err.message.includes("timed out")
                         ) {
-                          if (st._tag === "Running") {
-                            yield* Fiber.interrupt(st.run.fiber)
-                          }
-                          yield* Effect.sleep("1 second")
-                          yield* idleIfCurrent()
+                          // R3 (§6.6.2): abandon wait, don't interrupt. The
+                          // work fiber stays alive in the background; a future
+                          // wake can re-attach. Do NOT interrupt or mark idle.
                           return yield* Effect.fail(new Error("ensureRunning: existing run timed out after 15 minutes"))
                         }
                         return yield* Effect.failCause(exit.cause)

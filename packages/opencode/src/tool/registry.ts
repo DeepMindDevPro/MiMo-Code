@@ -66,6 +66,10 @@ import { shellWrap } from "./shell-wrap"
 import * as BashInteractive from "./bash-interactive"
 import { resolveInvocationStyle } from "./invocation-style"
 import { BuiltinWorkflow } from "@/workflow/builtin"
+import { ScheduleTool } from "./schedule"
+import { GoalTool } from "./goal"
+import { defaultLayer as scheduleDefaultLayer } from "@/schedule/schedule"
+import { defaultLayer as goalTableDefaultLayer } from "@/goal/goal"
 
 const log = Log.create({ service: "tool.registry" })
 
@@ -150,6 +154,8 @@ export const layer = Layer.effect(
     const memorytool = yield* MemoryTool
     const tasktool = yield* TaskTool
     const workflowtool = yield* WorkflowTool
+    const scheduletool = yield* ScheduleTool
+    const goaltool = yield* GoalTool
     const agent = yield* Agent.Service
 
     const state = yield* InstanceState.make<State>(
@@ -240,6 +246,8 @@ export const layer = Layer.effect(
           history: Tool.init(historytool),
           task: Tool.init(tasktool),
           workflow: Tool.init(workflowtool),
+          schedule: Tool.init(scheduletool),
+          goal: Tool.init(goaltool),
         })
 
         return {
@@ -271,6 +279,8 @@ export const layer = Layer.effect(
             tool.history,
             tool.task,
             ...(Flag.MIMOCODE_EXPERIMENTAL_WORKFLOW_TOOL ? [tool.workflow] : []),
+            tool.schedule,
+            tool.goal,
           ],
           actor: tool.actor,
           read: tool.read,
@@ -395,6 +405,13 @@ export const layer = Layer.effect(
 
     return Service.of({ ids, all, named, tools, reload })
   }),
+).pipe(
+  // P2+.1/P2+.2: the schedule & goal tools bring their backing services
+  // (Schedule → Inbox chain, GoalTable → Database) along with the registry
+  // layer so custom test/production layer compositions that build on
+  // ToolRegistry.layer stay self-contained for these two tool-local services.
+  Layer.provide(scheduleDefaultLayer),
+  Layer.provide(goalTableDefaultLayer),
 )
 
 export const defaultLayer = Layer.suspend(() =>

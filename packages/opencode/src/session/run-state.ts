@@ -146,9 +146,12 @@ export const layer = Layer.effect(
       onInterrupt: Effect.Effect<MessageV2.WithParts>,
       work: Effect.Effect<MessageV2.WithParts>,
     ) {
-      const r = yield* runner(sessionID, agentID, onInterrupt)
       let lastError: unknown
       for (let attempt = 0; attempt <= AUTO_RETRY_MAX_ATTEMPTS; attempt++) {
+        // Re-fetch runner each iteration — onIdle may have deleted it from
+        // the Map during backoff sleep, and reusing a stale `r` reference
+        // causes the retry race (§6.6.2: "Runner retry/cancel race").
+        const r = yield* runner(sessionID, agentID, onInterrupt)
         try {
           const result = yield* r.ensureRunning(work).pipe(
             Effect.timeout("15 minutes"),
@@ -165,12 +168,13 @@ export const layer = Layer.effect(
                       typeof err?.message === "string" &&
                       err.message.includes("timed out")
                     ) {
-                      yield* Effect.logDebug("ensureRunning timed out, interrupting runner", {
+                      yield* Effect.logDebug("ensureRunning timed out, abandoning wait (R3: no interrupt)", {
                         sessionID,
                         agentID,
                         attempt: attempt + 1,
                       })
-                      yield* r.cancel
+                      // R3 (§6.6.2): abandon the wait, do NOT cancel the runner.
+                      // The work fiber stays alive; a future wake can re-attach.
                       throw new Error("ensureRunning timed out after 15 minutes")
                     }
                     return yield* Effect.failCause(exit.cause)

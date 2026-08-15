@@ -103,6 +103,19 @@ import { shouldAutoDream, shouldAutoDistill, DREAM_TASK, DISTILL_TASK, AUTO_DREA
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
 
+// §4.8-4 harness synthetic-turn marker. goal_round / schedule rows injected
+// by Inbox.synthesizeClaimed tag their text parts with metadata.source so
+// downstream gates can tell harness-driven turns apart from human ones.
+// Exported for unit testing (U10).
+export function isHarnessSyntheticTurn(parts: MessageV2.Part[]): boolean {
+  return parts.some(
+    (part) =>
+      part.type === "text" &&
+      part.synthetic &&
+      (part.metadata?.["source"] === "goal_round" || part.metadata?.["source"] === "schedule"),
+  )
+}
+
 // Recall-reminder hints, rendered in each tool's configured invocation style so
 // shell-mode sessions never see a JSON-shaped example (which primes models to
 // emit JSON and crash the shell parser). `memory` has no shell form, so it is
@@ -125,6 +138,8 @@ export function recallHintLines(toolCfg: ToolStyleConfig | undefined): string[] 
  * TODO: lift to mimocode.json config (e.g. session.maxGoalReact).
  */
 const MAX_GOAL_REACT = 12
+/** §4.8-7 judge circuit breaker: consecutive judge failures >= this flips goalGate fail-closed. */
+const GOAL_JUDGE_FAILURE_LIMIT = 3
 
 /**
  * Number of consecutive finished assistant steps with an identical action
@@ -2004,7 +2019,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         // tasks orphaned by subagent gates that hit their own cap. Runs
         // BEFORE goalGate because task state is cheaper to settle and a
         // pending-task board pollutes any goal verdict.
-        const taskGate = Effect.fn("SessionPrompt.taskGate")(function* (lastUser: MessageV2.User) {
+        const taskGate = Effect.fn("SessionPrompt.taskGate")(function* (
+          lastUser: MessageV2.User,
+          lastUserParts: MessageV2.Part[] = [],
+        ) {
           if ((agentID ?? "main") !== "main") return false
           // If the main agent has the `task` tool stripped (Permission.disabled),
           // a nudge to call `task done` is unsatisfiable and would re-loop to
@@ -2022,6 +2040,14 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           // its turn can drop `task` even when permission allows it; nudging
           // is then unsatisfiable. Same skip rationale, narrower window.
           if (lastUser.tools?.["task"] === false) return false
+          // Third skip layer (§4.8-4): turns whose user message was
+          // synthesized by the harness itself (goal rounds, schedule
+          // dispatches) carry metadata.source on their text parts. Those
+          // turns are driven by the harness's own budget/cadence logic;
+          // nudging them to call `task done` would stack a second auto-turn
+          // driver on top and double-extend the loop. Human `text` rows stay
+          // untagged, so human turns still get gate scrutiny.
+          if (isHarnessSyntheticTurn(lastUserParts)) return false
 
           const count = yield* taskGateState.get(sessionID)
           // runLoop is annotated `R = never`; TaskGate.decide raises a
@@ -2096,13 +2122,41 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             .pipe(
               Effect.catch((err) =>
                 Effect.gen(function* () {
-                  yield* slog.warn("goal judge failed; allowing stop", { error: String(err) })
+                  // §4.8-7 judge circuit breaker: single failure stays
+                  // fail-open (allow stop), but GOAL_JUDGE_FAILURE_LIMIT
+                  // consecutive failures flip to fail-closed — clear the goal
+                  // so a persistently broken judge can never trap the session.
+                  const failures = yield* goal.bumpJudgeFailure(sessionID)
+                  if (failures >= GOAL_JUDGE_FAILURE_LIMIT) {
+                    yield* slog.warn("goal judge circuit breaker tripped; failing closed", {
+                      sessionID,
+                      failures,
+                    })
+                    yield* bus.publish(Goal.Event.Updated, {
+                      sessionID,
+                      goal: undefined,
+                      lastVerdict: {
+                        ok: false,
+                        reason: "judge-failed: circuit breaker tripped after consecutive judge errors",
+                        attempt: active.react,
+                        error: true,
+                      },
+                    })
+                    yield* goal.clear(sessionID)
+                    return { ok: true, reason: "judge circuit breaker", judgeFailed: true } as Goal.Verdict & {
+                      judgeFailed: true
+                    }
+                  }
+                  yield* slog.warn("goal judge failed; allowing stop", { error: String(err), failures })
                   return { ok: true, reason: "judge error", judgeFailed: true } as Goal.Verdict & {
                     judgeFailed: true
                   }
                 }),
               ),
             )
+          // A returned verdict means the judge call itself succeeded — reset
+          // the consecutive-failure streak (only the catch path counts).
+          yield* goal.resetJudgeFailures(sessionID)
 
           if (verdict.ok || verdict.impossible) {
             yield* slog.info("goal satisfied; allowing stop", {
@@ -2379,7 +2433,15 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           // must not touch session-level status (Runner.onBusy is Effect.void
           // for non-main actors per F47).
           if (!agentID || agentID === "main") yield* status.set(sessionID, { type: "busy" })
-          yield* inbox.drain(sessionID, agentID ?? "main").pipe(Effect.ignore)
+          // §4.3 turn/step boundary: first step drains at turn level
+          // (1 next-turn + all next-step rows → synthetic user message);
+          // subsequent steps claim ONLY newly-arrived next-step rows so
+          // mid-turn injections land at the next model call (P2.4).
+          if (step === 0) {
+            yield* inbox.drain(sessionID, agentID ?? "main").pipe(Effect.ignore)
+          } else {
+            yield* inbox.drainSteps(sessionID, agentID ?? "main").pipe(Effect.ignore)
+          }
           yield* slog.info("loop", { step })
 
           // F37: filter by agentID so subagent slices stay isolated from the
@@ -2395,12 +2457,18 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           })
 
           let lastUser: MessageV2.User | undefined
+          let lastUserParts: MessageV2.Part[] = []
           let lastAssistant: MessageV2.Assistant | undefined
           let lastFinished: MessageV2.Assistant | undefined
           let tasks: MessageV2.SubtaskPart[] = []
           for (let i = msgs.length - 1; i >= 0; i--) {
             const msg = msgs[i]
-            if (!lastUser && msg.info.role === "user") lastUser = msg.info
+            if (!lastUser && msg.info.role === "user") {
+              lastUser = msg.info
+              // Parts of the last user message — taskGate reads the §4.8-4
+              // synthetic marker (metadata.source) off these.
+              lastUserParts = msg.parts
+            }
             if (!lastAssistant && msg.info.role === "assistant") lastAssistant = msg.info
             if (!lastFinished && msg.info.role === "assistant" && msg.info.finish) lastFinished = msg.info
             if (lastUser && lastFinished) break
@@ -2491,7 +2559,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             if (classification.type === "final" && classification.degraded)
               yield* slog.warn("degraded final on abnormal finish", { finish: lastAssistant.finish })
             if (classification.type !== "continue") {
-              if (yield* taskGate(lastUser)) continue
+              if (yield* taskGate(lastUser, lastUserParts)) continue
               if (yield* goalGate(lastUser)) continue
               yield* slog.info("exiting loop", { classification: classification.type })
               break
@@ -2677,23 +2745,39 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           // Real-time microcompact: trigger when user returns after idle gap
           // OR when context pressure is high to free context space without LLM summarization overhead.
           if (!isBoundedComputation) {
-            const timeTrigger = SessionMicrocompact.shouldTriggerTimeBasedMC(msgs)
-            const contextTokens = lastFinished?.tokens.input
-            const smartTrigger = SessionMicrocompact.shouldTriggerSmartMC(msgs, contextTokens)
+            // MC is preventive context hygiene, NOT overflow recovery: clearing
+            // tool outputs while the model window has ample headroom only
+            // forces re-reads (double token cost) and makes the model report
+            // phantom "context truncation" (1M window at 20% usage, long tests
+            // crossing the 5-min idle gap). Gate BOTH triggers on real window
+            // pressure (pressureLevel 1 = >=50% of usable) and honor
+            // compaction.auto=false, which previously only gated overflow.
+            const mcCfg = yield* config.get()
+            if (mcCfg.compaction?.auto !== false) {
+              const mcPressure =
+                lastFinished && lastFinished.tokens
+                  ? pressureLevel({ cfg: mcCfg, tokens: lastFinished.tokens, model })
+                  : 0
+              if (mcPressure >= 1) {
+                const timeTrigger = SessionMicrocompact.shouldTriggerTimeBasedMC(msgs)
+                const contextTokens = lastFinished?.tokens.input
+                const smartTrigger = SessionMicrocompact.shouldTriggerSmartMC(msgs, contextTokens)
 
-            const shouldRun = timeTrigger.trigger || smartTrigger.trigger
-            if (shouldRun) {
-              const keepRecent = SessionMicrocompact.getTimeBasedMCConfig().keepRecent
-              const result = yield* Effect.promise(() =>
-                SessionMicrocompact.runMicrocompact({ sessionID, agentID: "main", keepRecent })
-              )
-              const triggerReason = timeTrigger.trigger ? "idle_gap" : smartTrigger.reason
-              slog.info("microcompact triggered", {
-                reason: triggerReason,
-                gapMinutes: timeTrigger.gapMinutes,
-                savings: smartTrigger.savings,
-                cleared: result.cleared,
-              })
+                const shouldRun = timeTrigger.trigger || smartTrigger.trigger
+                if (shouldRun) {
+                  const keepRecent = SessionMicrocompact.getTimeBasedMCConfig().keepRecent
+                  const result = yield* Effect.promise(() =>
+                    SessionMicrocompact.runMicrocompact({ sessionID, agentID: "main", keepRecent })
+                  )
+                  const triggerReason = timeTrigger.trigger ? "idle_gap" : smartTrigger.reason
+                  yield* slog.info("microcompact triggered", {
+                    reason: triggerReason,
+                    gapMinutes: timeTrigger.gapMinutes,
+                    savings: smartTrigger.savings,
+                    cleared: result.cleared,
+                  })
+                }
+              }
             }
           }
 
@@ -3400,7 +3484,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           }
 
           if (outcome === "break") {
-            if (yield* taskGate(lastUser)) continue
+            if (yield* taskGate(lastUser, lastUserParts)) continue
             if (yield* goalGate(lastUser)) continue
             break
           }

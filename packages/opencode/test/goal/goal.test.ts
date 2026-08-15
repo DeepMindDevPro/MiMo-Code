@@ -1,0 +1,136 @@
+import { describe, expect } from "bun:test"
+import { Effect, Layer } from "effect"
+import { NodeFileSystem } from "@effect/platform-node"
+import { provideTmpdirInstance } from "@test/fixture/fixture"
+import { testEffect } from "@test/lib/effect"
+import { SessionDefaultLayer, SessionService } from "@/session"
+import { ActorRegistry } from "@/actor/registry"
+import { Bus } from "@/bus"
+import { Service as Goal, defaultLayer as goalDefaultLayer } from "@/goal/goal"
+import * as CrossSpawnSpawner from "@/effect/cross-spawn-spawner"
+
+const infra = Layer.mergeAll(
+  NodeFileSystem.layer,
+  CrossSpawnSpawner.defaultLayer,
+  SessionDefaultLayer,
+  ActorRegistry.defaultLayer,
+  Bus.defaultLayer,
+  goalDefaultLayer,
+)
+
+const it = testEffect(infra)
+
+describe("Goal service", () => {
+  it.live("set + get lifecycle", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sess = yield* SessionService.use((s) => s.create({ title: "test" }))
+        const id = yield* Goal.use((g) =>
+          g.set({ sessionID: sess.id, actorID: "main", description: "achieve X" }),
+        )
+        expect(id).toBeTruthy()
+
+        const row = yield* Goal.use((g) => g.get(sess.id, "main"))
+        expect(row).not.toBeNull()
+        expect(row!.description).toBe("achieve X")
+        expect(row!.status).toBe("active")
+        expect(row!.armed).toBe(0)
+      }),
+    ),
+  )
+
+  it.live("resume rejects non-whitelisted source when rounds >= max/2", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sess = yield* SessionService.use((s) => s.create({ title: "test" }))
+        const id = yield* Goal.use((g) =>
+          g.set({ sessionID: sess.id, actorID: "main", description: "goal", maxGoalRounds: 4 }),
+        )
+
+        for (let i = 0; i < 2; i++) {
+          yield* Goal.use((g) => g.incrementRounds(id))
+        }
+
+        const exit = yield* Goal.use((g) => g.resume(id, "schedule_dispatch")).pipe(Effect.exit)
+        expect(exit._tag).toBe("Failure")
+      }),
+    ),
+  )
+
+  it.live("resume accepts whitelisted source when rounds < max/2", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sess = yield* SessionService.use((s) => s.create({ title: "test" }))
+        const id = yield* Goal.use((g) =>
+          g.set({ sessionID: sess.id, actorID: "main", description: "goal", maxGoalRounds: 10 }),
+        )
+
+        yield* Goal.use((g) => g.incrementRounds(id))
+
+        yield* Goal.use((g) => g.resume(id, "startup_recovery"))
+
+        const armed = yield* Goal.use((g) => g.isArmed(id))
+        expect(armed).toBe(true)
+      }),
+    ),
+  )
+
+  it.live("resume accepts manual source regardless of rounds", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sess = yield* SessionService.use((s) => s.create({ title: "test" }))
+        const id = yield* Goal.use((g) =>
+          g.set({ sessionID: sess.id, actorID: "main", description: "goal", maxGoalRounds: 2 }),
+        )
+
+        for (let i = 0; i < 2; i++) {
+          yield* Goal.use((g) => g.incrementRounds(id))
+        }
+
+        yield* Goal.use((g) => g.resume(id, "manual"))
+        const armed = yield* Goal.use((g) => g.isArmed(id))
+        expect(armed).toBe(true)
+      }),
+    ),
+  )
+
+  it.live("judge complete marks goal as completed and disarms", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sess = yield* SessionService.use((s) => s.create({ title: "test" }))
+        const id = yield* Goal.use((g) =>
+          g.set({ sessionID: sess.id, actorID: "main", description: "goal" }),
+        )
+        yield* Goal.use((g) => g.resume(id, "manual"))
+
+        const result = yield* Goal.use((g) => g.judge(id, "complete"))
+        expect(result.completed).toBe(true)
+        expect(result.revision).toBe(1)
+
+        const armed = yield* Goal.use((g) => g.isArmed(id))
+        expect(armed).toBe(false)
+
+        const row = yield* Goal.use((g) => g.get(sess.id, "main"))
+        expect(row).toBeNull()
+      }),
+    ),
+  )
+
+  it.live("disarmOnCrash disarms all armed goals", () =>
+    provideTmpdirInstance(() =>
+      Effect.gen(function* () {
+        const sess = yield* SessionService.use((s) => s.create({ title: "test" }))
+        const id = yield* Goal.use((g) =>
+          g.set({ sessionID: sess.id, actorID: "main", description: "goal" }),
+        )
+        yield* Goal.use((g) => g.resume(id, "manual"))
+        expect(yield* Goal.use((g) => g.isArmed(id))).toBe(true)
+
+        const count = yield* Goal.use((g) => g.disarmOnCrash())
+        expect(count).toBeGreaterThanOrEqual(1)
+
+        expect(yield* Goal.use((g) => g.isArmed(id))).toBe(false)
+      }),
+    ),
+  )
+})

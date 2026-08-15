@@ -50,6 +50,13 @@ export const Info = z
     options: z.record(z.string(), z.any()),
     steps: z.number().int().positive().optional(),
     toolAllowlist: z.array(z.string()).optional(),
+    /**
+     * R1 (§4.6): locked agents (initializer/coding/webhook) cannot be disabled
+     * or have their permission relaxed by user config. Override loop skips
+     * disabled-locked; merge only permits tightening (adding deny rules), not
+     * relaxing (removing deny rules). Guards the prompt-injection defense.
+     */
+    locked: z.boolean().optional(),
   })
   .meta({
     ref: "Agent",
@@ -451,10 +458,64 @@ export const layer = Layer.effect(
             permission: Permission.merge(Permission.fromConfig({ "*": "deny" }), user),
             toolAllowlist: [],
           },
+          initializer: {
+            name: "initializer",
+            color: "#4ade80",
+            description:
+              "Harness initializer agent. Reads context, plans the task, dispatches to coding. Locked — user config cannot disable or relax permissions.",
+            options: {},
+            permission: Permission.mergeTightenOnly(
+              Permission.merge(
+                Permission.fromConfig({ "*": "deny" }),
+                Permission.fromConfig({ read: "allow" }),
+              ),
+              user,
+            ),
+            mode: "primary",
+            native: true,
+            locked: true,
+          },
+          coding: {
+            name: "coding",
+            color: "#22d3ee",
+            description:
+              "Harness coding agent. Executes the coding work planned by initializer. Locked — user config cannot disable or relax permissions.",
+            options: {},
+            permission: Permission.mergeTightenOnly(
+              Permission.merge(
+                Permission.fromConfig({ "*": "deny" }),
+                Permission.fromConfig({ read: "allow", write: "allow", edit: "allow", bash: "allow" }),
+              ),
+              user,
+            ),
+            mode: "primary",
+            native: true,
+            locked: true,
+          },
+          webhook: {
+            name: "webhook",
+            color: "#f59e0b",
+            description:
+              "Webhook-triggered agent. Restricted permissions to prevent prompt injection from external payloads. Locked — user config cannot disable or relax permissions.",
+            options: {},
+            permission: Permission.mergeTightenOnly(
+              Permission.merge(
+                Permission.fromConfig({ "*": "deny" }),
+                Permission.fromConfig({ read: "allow", grep: "allow", glob: "allow", list: "allow", bash: "ask" }),
+              ),
+              user,
+            ),
+            mode: "primary",
+            native: true,
+            locked: true,
+          },
         }
 
         for (const [key, value] of Object.entries(cfg.agent ?? {})) {
           if (value.disable) {
+            // R1 (§4.6): locked agents cannot be disabled by user config
+            // (prompt-injection defense — user config can only tighten, never remove)
+            if (agents[key]?.locked) continue
             delete agents[key]
             continue
           }
@@ -483,7 +544,10 @@ export const layer = Layer.effect(
           item.steps = value.steps ?? item.steps
           item.toolAllowlist = value.tool_allowlist ?? item.toolAllowlist
           item.options = mergeDeep(item.options, value.options ?? {})
-          item.permission = Permission.merge(item.permission, Permission.fromConfig(value.permission ?? {}))
+          const userPerm = Permission.fromConfig(value.permission ?? {})
+          item.permission = item.locked
+            ? Permission.mergeTightenOnly(item.permission, userPerm)
+            : Permission.merge(item.permission, userPerm)
         }
 
         // Ensure Truncate.GLOB is allowed unless explicitly configured

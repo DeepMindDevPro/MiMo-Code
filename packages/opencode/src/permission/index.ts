@@ -455,6 +455,16 @@ export function merge(...rulesets: Ruleset[]): Ruleset {
   return rulesets.flat()
 }
 
+/**
+ * R1 (§4.6): tighten-only merge for locked agents. Locked agents (webhook,
+ * initializer, coding) handle untrusted external input, so user config may
+ * only ADD deny rules — never allow/ask (which could relax the defense).
+ * Returns only the user rules with action "deny"; all allow/ask are dropped.
+ */
+export function mergeTightenOnly(defaults: Ruleset, user: Ruleset): Ruleset {
+  return [...defaults, ...user.filter((r) => r.action === "deny")]
+}
+
 const EDIT_TOOLS = ["edit", "write", "apply_patch", "multiedit"]
 
 export function disabled(tools: string[], ruleset: Ruleset): Set<string> {

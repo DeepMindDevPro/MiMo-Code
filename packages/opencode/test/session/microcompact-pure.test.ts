@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   shouldTriggerTimeBasedMC,
+  shouldTriggerSmartMC,
   getLastAssistantTimestamp,
   estimateTokenSavings,
   COMPACTABLE_TOOL_NAMES,
@@ -101,5 +102,46 @@ describe("getTimeBasedMCConfig", () => {
     expect(config.enabled).toBe(true)
     expect(config.gapThresholdMinutes).toBe(5)
     expect(config.keepRecent).toBe(5)
+  })
+})
+
+describe("shouldTriggerSmartMC contextPressure dimension (chars vs tokens)", () => {
+  // 15 compactable tools, each output 4000 chars (below the 8000-char
+  // large-output threshold) = 60000 chars total ≈ 15000 tokens.
+  const makeMessages = (charsPerTool: number) =>
+    [
+      {
+        info: { role: "assistant" as const, time: { created: Date.now() } },
+        parts: Array.from({ length: 15 }, (_, i) => ({
+          type: "tool" as const,
+          tool: "read",
+          callID: `c${i}`,
+          state: {
+            status: "completed" as const,
+            input: {},
+            output: "A".repeat(charsPerTool),
+            time: { start: 0, end: 1 },
+          },
+        })),
+      },
+    ] as unknown as MessageV2.WithParts[]
+
+  test("does NOT trigger when chars/contextTokens ratio >30% but token ratio is ~10% (dimension fix)", () => {
+    // 60000 chars / 150000 tokens = 40% with the OLD char-based math (would
+    // trigger). After the fix: 15000 estimated tokens / 150000 = 10% → no
+    // trigger, and no tool exceeds the 8000-char large-output threshold.
+    const result = shouldTriggerSmartMC(makeMessages(4000), 150_000)
+    expect(result.trigger).toBe(false)
+    expect(result.reason).toBe("within_threshold")
+  })
+
+  test("triggers via high_context_pressure when token-estimated pressure exceeds 30%", () => {
+    // 15 x 7000 chars = 105000 chars ≈ 26250 tokens vs 80000-token context
+    // → 32.8% estimated pressure. Each output stays under the 8000-char
+    // per-tool threshold so the trigger reason must be pressure, not
+    // large_outputs.
+    const result = shouldTriggerSmartMC(makeMessages(7000), 80_000)
+    expect(result.trigger).toBe(true)
+    expect(result.reason).toBe("high_context_pressure")
   })
 })

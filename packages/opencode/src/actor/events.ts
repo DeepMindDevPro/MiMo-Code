@@ -67,6 +67,27 @@ export const InboxArrived = BusEvent.define(
   }),
 )
 
+export const InboxClaimed = BusEvent.define(
+  "inbox.claimed",
+  z.object({
+    receiverSessionID: SessionID.zod,
+    receiverActorID: z.string(),
+    target: z.enum(["next-turn", "next-step"]),
+    count: z.number(),
+    inboxIDs: z.array(z.string()),
+  }),
+)
+
+export const InboxDiscarded = BusEvent.define(
+  "inbox.discarded",
+  z.object({
+    receiverSessionID: SessionID.zod,
+    receiverActorID: z.string(),
+    inboxIDs: z.array(z.string()),
+    reason: z.enum(["removed", "cleared"]),
+  }),
+)
+
 const CoordinationViolationSchema = z.object({
   type: z.enum(["serial_instead_of_parallel", "no_spawn_after_replan", "synthesize_missing", "status_not_checked"]),
   message: z.string(),

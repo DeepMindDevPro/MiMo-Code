@@ -1,0 +1,23 @@
+Set and manage a persistent autonomous goal for this session.
+
+A goal arms a stop-condition driver: when the main agent goes idle with an active
+armed goal, the harness re-checks the goal (independent judge) and may drive
+another round of work until the goal is satisfied, genuinely impossible, or the
+round budget is exhausted. Use it when the user asks you to keep working
+autonomously until a verifiable condition is met ("keep going until all tests
+pass", "iterate until the build is green").
+
+Operations:
+- create: set or replace the session's active goal. Provide a verifiable
+  `description` (objective, success criteria) and optional `max_goal_rounds`
+  (default 10). Returns the goal id and revision.
+- list: show the current active goal (status, rounds started, max rounds,
+  blocked code if any).
+- complete: mark the goal satisfied (status=completed, disarmed).
+- cancel: abandon the goal (status=abandoned, disarmed) — use when the user
+  cancels or the goal proves impossible.
+
+Notes:
+- One active goal per (session, agent); create replaces the description.
+- If a goal is blocked (e.g. judge-failed circuit breaker), it must be resumed
+  by the user (/goal resume) — do not attempt to work around it by re-creating.

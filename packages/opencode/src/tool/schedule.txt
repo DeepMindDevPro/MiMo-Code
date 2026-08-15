@@ -1,0 +1,17 @@
+Schedule future reminders for this session, list them, or cancel one.
+
+Schedules fire autonomously: when due, the payload message is delivered into your inbox (next-turn) and the harness loop wakes you — you do NOT need to poll.
+
+Operations:
+- create: requires `kind` + `message`, plus the kind-specific timing field:
+  - kind=after_seconds → `after_seconds` (delay from now, in seconds)
+  - kind=at → `at` (absolute Unix ms timestamp)
+  - kind=every_seconds → `every_seconds` (repeat interval; minimum 300 seconds = 5 minutes)
+- list: optionally filter by `state` (scheduled|dispatched). Returns id, kind, state, next_due, message.
+- delete: requires `id` (get it from list).
+
+Guidance:
+- Use this for "check back in N minutes", periodic health checks, or delayed retries.
+- every_seconds is for periodic duties only — do NOT schedule high-frequency polling (< 5 min is rejected).
+- Schedules are scoped to THIS session and actor; forked subagents do not inherit them.
+- If a create result reports `persistence_uncertain`, do NOT blindly retry — run list first to avoid duplicates.

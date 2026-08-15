@@ -28,6 +28,13 @@ export type Goal = {
   condition: string
   /** Number of judge-driven re-entries so far; bounded by MAX_GOAL_REACT in prompt.ts. */
   react: number
+  /**
+   * Consecutive judge failures (§4.8-7 circuit breaker). In-process count:
+   * single failures stay fail-open (allow stop), but >= JUDGE_FAILURE_LIMIT
+   * consecutive failures flip the gate to fail-closed — the goal is cleared so
+   * the session can never be trapped by a persistently broken judge model.
+   */
+  judgeFailures: number
 }
 
 export const Verdict = z.object({
@@ -85,6 +92,14 @@ export interface Interface {
   /** Increment the re-entry counter, returning the new count. */
   readonly bumpReact: (sessionID: SessionID) => Effect.Effect<number>
   /**
+   * Circuit breaker helpers (§4.8-7): consecutive judge failures counted
+   * in-process. bumpJudgeFailure returns the new consecutive count — the
+   * caller flips to fail-closed at JUDGE_FAILURE_LIMIT. A successful verdict
+   * resets the streak.
+   */
+  readonly bumpJudgeFailure: (sessionID: SessionID) => Effect.Effect<number>
+  readonly resetJudgeFailures: (sessionID: SessionID) => Effect.Effect<void>
+  /**
    * Run the judge over the conversation against the active goal's condition.
    * `msgs` is the main thread's message list; it is converted to native model
    * messages (tool calls/results/images preserved) so the judge independently
@@ -116,7 +131,7 @@ export const layer = Layer.effect(
 
     const set = Effect.fn("SessionGoal.set")(function* (sessionID: SessionID, condition: string) {
       const data = yield* InstanceState.get(state)
-      data.goals.set(sessionID, { condition, react: 0 })
+      data.goals.set(sessionID, { condition, react: 0, judgeFailures: 0 })
       yield* elog.info("goal set", { sessionID, condition })
       yield* bus.publish(Event.Updated, { sessionID, goal: { condition } })
     })
@@ -139,6 +154,20 @@ export const layer = Layer.effect(
       if (!goal) return 0
       goal.react += 1
       return goal.react
+    })
+
+    const bumpJudgeFailure = Effect.fn("SessionGoal.bumpJudgeFailure")(function* (sessionID: SessionID) {
+      const data = yield* InstanceState.get(state)
+      const goal = data.goals.get(sessionID)
+      if (!goal) return 0
+      goal.judgeFailures += 1
+      return goal.judgeFailures
+    })
+
+    const resetJudgeFailures = Effect.fn("SessionGoal.resetJudgeFailures")(function* (sessionID: SessionID) {
+      const data = yield* InstanceState.get(state)
+      const goal = data.goals.get(sessionID)
+      if (goal) goal.judgeFailures = 0
     })
 
     const evaluate = Effect.fn("SessionGoal.evaluate")(function* (input: {
@@ -218,8 +247,7 @@ export const layer = Layer.effect(
       return yield* Effect.promise(() => generateObject(params).then((r) => Verdict.parse(r.object)))
     })
 
-    return Service.of({ set, get, clear, bumpReact, evaluate })
-  }),
+    return Service.of({ set, get, clear, bumpReact, bumpJudgeFailure, resetJudgeFailures, evaluate })  }),
 )
 
 export const defaultLayer = layer.pipe(

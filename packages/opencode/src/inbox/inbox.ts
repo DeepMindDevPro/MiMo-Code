@@ -1,14 +1,14 @@
 import { Context, Effect, Layer, Scope, Schema } from "effect"
 import { ulid } from "ulid"
-import { Database, eq, and, lte, inArray } from "@/storage"
+import { Database, eq, and, lte, inArray, asc, isNull, isNotNull } from "@/storage"
 import { Bus } from "@/bus"
 import { ActorRegistry } from "@/actor/registry"
 import { Session } from "@/session"
 import { MessageID, PartID } from "@/session/schema"
-import { InboxArrived } from "@/actor/events"
+import { InboxArrived, InboxClaimed, InboxDiscarded } from "@/actor/events"
 import type { SessionID } from "@/session/schema"
 import { Log } from "@/util"
-import { InboxTable } from "./inbox.sql"
+import { InboxTable, type InboxRow } from "./inbox.sql"
 import { renderInboxRow } from "./render"
 import { sessionPromptRef, inboxServiceRef } from "./inbox-ref"
 
@@ -32,6 +32,16 @@ export class InboxReceiverNotFound extends Schema.TaggedErrorClass<InboxReceiver
   },
 ) {}
 
+export class DuplicateMessageError extends Schema.TaggedErrorClass<DuplicateMessageError>()(
+  "DuplicateMessageError",
+  {
+    messageId: Schema.String,
+    existingInboxID: Schema.String,
+  },
+) {}
+
+export type ClaimTarget = "next-turn" | "next-step"
+
 export interface SendInput {
   receiverSessionID: SessionID
   receiverActorID: string
@@ -39,15 +49,29 @@ export interface SendInput {
   senderActorID?: string
   content: string
   type?: string
+  target?: ClaimTarget
+  messageId?: string
 }
 
 export interface SendResult {
   inboxID: string
 }
 
+export interface ClaimInput {
+  sessionID: SessionID
+  actorID: string
+  target: ClaimTarget
+}
+
 export interface Interface {
   readonly send: (input: SendInput) => Effect.Effect<SendResult, InboxReceiverNotFound>
   readonly drain: (sessionID: SessionID, actorID: string) => Effect.Effect<number>
+  readonly drainSteps: (sessionID: SessionID, actorID: string) => Effect.Effect<number>
+  readonly claim: (target: ClaimTarget, sessionID: SessionID, actorID: string) => Effect.Effect<InboxRow[]>
+  readonly commitClaimed: (sessionID: SessionID, actorID: string) => Effect.Effect<number>
+  readonly validate: (messageId: string) => Effect.Effect<void, DuplicateMessageError>
+  readonly remove: (input: { sessionID: SessionID; actorID: string; inboxID: string }) => Effect.Effect<void>
+  readonly clear: (input: { sessionID: SessionID; actorID: string }) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Inbox") {}
@@ -87,6 +111,9 @@ export const layer: Layer.Layer<
         sender_session_id: input.senderSessionID ?? null,
         sender_actor_id: input.senderActorID ?? null,
         type: input.type ?? "text",
+        target: input.target ?? "next-step",
+        message_id: input.messageId ?? "",
+        claimed_at: null,
         content: { text: input.content },
         created_at: Date.now(),
       }
@@ -100,52 +127,179 @@ export const layer: Layer.Layer<
         type: row.type,
       })
 
-      // Fork-and-forget wake (B2). Sender returns after fork is scheduled;
-      // wake fiber lives in the service scope, so sender lifecycle does
-      // not affect delivery.
-      const promptRef = sessionPromptRef.current
-      if (promptRef) {
-        yield* promptRef
-          .loop({ sessionID: input.receiverSessionID, agentID: input.receiverActorID })
-          .pipe(Effect.ignore, Effect.forkIn(scope))
-      } else {
-        // Test fixtures / renderer-only paths can run without SessionPrompt.
-        // Row is durable; will be drained on next runLoop iteration.
-        log.warn("inbox.send: sessionPromptRef.current undefined — wake skipped", {
-          receiverActorID: input.receiverActorID,
-        })
-      }
-
+      // §4.2 CRITICAL: do NOT fork loop() here — HarnessLoop subscribes to
+      // InboxArrived and is the sole wake coordinator. In environments without
+      // HarnessLoop (tests, TUI without harness), the row is durable and will
+      // be drained on the next explicit loop iteration.
       return { inboxID: row.id }
     })
 
-    const drain = Effect.fn("Inbox.drain")(function* (
+    const claim = Effect.fn("Inbox.claim")(function* (
+      target: ClaimTarget,
       sessionID: SessionID,
       actorID: string,
     ) {
-      // Cheap indexed SELECT first — if inbox is empty, bail immediately.
-      // Common case: every iteration discovers nothing to drain.
+      const now = Date.now()
       const rows = yield* Effect.sync(() =>
+        Database.use((db) => {
+          const base = and(
+            eq(InboxTable.receiver_session_id, sessionID),
+            eq(InboxTable.receiver_actor_id, actorID),
+            isNull(InboxTable.claimed_at),
+          )
+          let selected: InboxRow[]
+          if (target === "next-turn") {
+            const nt = db
+              .select()
+              .from(InboxTable)
+              .where(and(base, eq(InboxTable.target, "next-turn")))
+              .orderBy(asc(InboxTable.id))
+              .limit(1)
+              .all()
+            const ns = db
+              .select()
+              .from(InboxTable)
+              .where(and(base, eq(InboxTable.target, "next-step")))
+              .orderBy(asc(InboxTable.id))
+              .limit(Math.max(0, MAX_DRAIN_PER_TURN - nt.length))
+              .all()
+            selected = [...nt, ...ns]
+          } else {
+            selected = db
+              .select()
+              .from(InboxTable)
+              .where(and(base, eq(InboxTable.target, "next-step")))
+              .orderBy(asc(InboxTable.id))
+              .limit(MAX_DRAIN_PER_TURN)
+              .all()
+          }
+          if (selected.length === 0) return [] as InboxRow[]
+          db.update(InboxTable)
+            .set({ claimed_at: now })
+            .where(inArray(InboxTable.id, selected.map((r) => r.id)))
+            .run()
+          return selected
+        }),
+      )
+      if (rows.length > 0) {
+        yield* bus.publish(InboxClaimed, {
+          receiverSessionID: sessionID,
+          receiverActorID: actorID,
+          target,
+          count: rows.length,
+          inboxIDs: rows.map((r) => r.id),
+        })
+      }
+      return rows
+    })
+
+    const commitClaimed = Effect.fn("Inbox.commitClaimed")(function* (
+      sessionID: SessionID,
+      actorID: string,
+    ) {
+      const deleted = yield* Effect.sync(() =>
         Database.use((db) =>
           db
-            .select()
-            .from(InboxTable)
+            .delete(InboxTable)
             .where(
               and(
                 eq(InboxTable.receiver_session_id, sessionID),
                 eq(InboxTable.receiver_actor_id, actorID),
+                isNotNull(InboxTable.claimed_at),
               ),
             )
-            .orderBy(InboxTable.id)
-            .limit(MAX_DRAIN_PER_TURN)
+            .returning({ id: InboxTable.id })
             .all(),
         ),
       )
-      if (rows.length === 0) return 0
+      return deleted.length
+    })
 
-      // Find the most recent real (non-system) assistant in this slice so the
-      // synthetic user message inherits its agent + model. Pulled into Inbox
-      // module so plan 3 can delete actor/completion.ts wholesale.
+    const validate = Effect.fn("Inbox.validate")(function* (messageId: string) {
+      if (!messageId) return
+      const existing = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db
+            .select({ id: InboxTable.id })
+            .from(InboxTable)
+            .where(eq(InboxTable.message_id, messageId))
+            .limit(1)
+            .all(),
+        ),
+      )
+      if (existing.length > 0) {
+        return yield* Effect.fail(
+          new DuplicateMessageError({ messageId, existingInboxID: existing[0]!.id }),
+        )
+      }
+    })
+
+    const remove = Effect.fn("Inbox.remove")(function* (input: {
+      sessionID: SessionID
+      actorID: string
+      inboxID: string
+    }) {
+      const deleted = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db
+            .delete(InboxTable)
+            .where(
+              and(
+                eq(InboxTable.receiver_session_id, input.sessionID),
+                eq(InboxTable.receiver_actor_id, input.actorID),
+                eq(InboxTable.id, input.inboxID),
+              ),
+            )
+            .returning({ id: InboxTable.id })
+            .all(),
+        ),
+      )
+      if (deleted.length > 0) {
+        yield* bus.publish(InboxDiscarded, {
+          receiverSessionID: input.sessionID,
+          receiverActorID: input.actorID,
+          inboxIDs: deleted.map((r) => r.id),
+          reason: "removed" as const,
+        })
+      }
+    })
+
+    const clear = Effect.fn("Inbox.clear")(function* (input: {
+      sessionID: SessionID
+      actorID: string
+    }) {
+      const deleted = yield* Effect.sync(() =>
+        Database.use((db) =>
+          db
+            .delete(InboxTable)
+            .where(
+              and(
+                eq(InboxTable.receiver_session_id, input.sessionID),
+                eq(InboxTable.receiver_actor_id, input.actorID),
+              ),
+            )
+            .returning({ id: InboxTable.id })
+            .all(),
+        ),
+      )
+      if (deleted.length > 0) {
+        yield* bus.publish(InboxDiscarded, {
+          receiverSessionID: input.sessionID,
+          receiverActorID: input.actorID,
+          inboxIDs: deleted.map((r) => r.id),
+          reason: "cleared" as const,
+        })
+      }
+    })
+
+    // Shared: render claimed rows as a synthetic user message (inheriting the
+    // last real assistant's agent+model) and hard-delete them on success.
+    // On "no real assistant yet", un-claims the rows so they're retried later.
+    const synthesizeClaimed = Effect.fn("Inbox.synthesizeClaimed")(function* (
+      rows: InboxRow[],
+      sessionID: SessionID,
+      actorID: string,
+    ) {
       const sliceMessages = yield* sessions.messages({ sessionID, agentID: actorID })
       const lastReal = sliceMessages.findLast(
         (m) =>
@@ -161,17 +315,25 @@ export const layer: Layer.Layer<
         !lastReal.info.model ||
         !("agent" in lastReal.info)
       ) {
-        // Slice has no real assistant yet — defer the drain. Rows stay in the
-        // inbox; next iteration after a real turn will pick them up.
+        // No real assistant yet — un-claim the rows so they're available next time.
+        yield* Effect.sync(() =>
+          Database.use((db) =>
+            db
+              .update(InboxTable)
+              .set({ claimed_at: null })
+              .where(
+                and(
+                  eq(InboxTable.receiver_session_id, sessionID),
+                  eq(InboxTable.receiver_actor_id, actorID),
+                  isNotNull(InboxTable.claimed_at),
+                ),
+              )
+              .run(),
+          ),
+        )
         return 0
       }
 
-      // Non-transactional crash window: updateMessage + updatePart commit
-      // before the inbox DELETE. A crash between them re-renders the same
-      // rows on next drain — LLM sees duplicated notifications. Tolerable;
-      // a transactional fix would require threading tx through
-      // sessions.updateMessage/updatePart, which crosses three abstraction
-      // layers.
       const msgID = MessageID.ascending()
       const now = Date.now()
       yield* sessions.updateMessage({
@@ -183,7 +345,12 @@ export const layer: Layer.Layer<
         agent: lastReal.info.agent,
         model: lastReal.info.model,
       })
+      // §4.8-4 synthetic marker: rows injected by the harness's own drivers
+      // (goal rounds, schedule dispatches) tag their parts with
+      // metadata.source so downstream gates (taskGate) can tell harness-
+      // driven turns apart from human ones. Human `text` rows stay untagged.
       for (const row of rows) {
+        const source = row.type === "goal_round" || row.type === "schedule" ? { source: row.type } : undefined
         yield* sessions.updatePart({
           id: PartID.ascending(),
           messageID: msgID,
@@ -191,21 +358,43 @@ export const layer: Layer.Layer<
           type: "text" as const,
           synthetic: true,
           text: renderInboxRow(row),
+          ...(source ? { metadata: source } : {}),
         })
       }
-      yield* Effect.sync(() =>
-        Database.use((db) =>
-          db
-            .delete(InboxTable)
-            .where(inArray(InboxTable.id, rows.map((r) => r.id)))
-            .run(),
-        ),
-      )
+
+      // Hard-delete the claimed rows after successful processing.
+      yield* commitClaimed(sessionID, actorID)
 
       return rows.length
     })
 
-    const impl = Service.of({ send, drain })
+    const drain = Effect.fn("Inbox.drain")(function* (
+      sessionID: SessionID,
+      actorID: string,
+    ) {
+      // Crash-safe claim: soft-delete (SET claimed_at) before processing.
+      // If a crash happens between claim and commitClaimed, the rows have
+      // claimed_at set and can be recovered by the startup compensation scan
+      // (re-process ≤1 time, zero loss — §4.3 crash-window bug fix).
+      const rows = yield* claim("next-turn", sessionID, actorID)
+      if (rows.length === 0) return 0
+      return yield* synthesizeClaimed(rows, sessionID, actorID)
+    })
+
+    // P2.4 (§4.3) step boundary: claim ONLY next-step rows and synthesize
+    // them into the current step's context. Called by the prompt loop on
+    // every non-first step so mid-turn injections land at the next model
+    // call without waiting for a full turn boundary.
+    const drainSteps = Effect.fn("Inbox.drainSteps")(function* (
+      sessionID: SessionID,
+      actorID: string,
+    ) {
+      const rows = yield* claim("next-step", sessionID, actorID)
+      if (rows.length === 0) return 0
+      return yield* synthesizeClaimed(rows, sessionID, actorID)
+    })
+
+    const impl = Service.of({ send, drain, drainSteps, claim, commitClaimed, validate, remove, clear })
     inboxServiceRef.current = impl
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {

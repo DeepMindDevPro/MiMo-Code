@@ -14,11 +14,15 @@ export const InboxTable = sqliteTable(
     sender_session_id: text().$type<SessionID>(),
     sender_actor_id: text(),
     type: text().notNull().default("text"),
+    target: text().notNull().default("next-step"),
+    message_id: text().notNull().default(""),
+    claimed_at: integer(),
     content: text({ mode: "json" }).$type<unknown>().notNull(),
     created_at: integer().notNull(),
   },
   (t) => [
-    index("inbox_receiver_idx").on(t.receiver_session_id, t.receiver_actor_id, t.id),
+    index("inbox_receiver_idx").on(t.receiver_session_id, t.receiver_actor_id, t.target, t.id),
+    index("inbox_message_id_idx").on(t.message_id),
     index("inbox_created_idx").on(t.created_at),
   ],
 )

@@ -1,0 +1,1 @@
+ALTER TABLE `goal` ADD `blocked_code` text;
