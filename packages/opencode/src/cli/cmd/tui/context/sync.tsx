@@ -205,6 +205,9 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       actor: {
         [sessionID: string]: ActorEntry[]
       }
+      harness_phase: {
+        [key: string]: string
+      }
       workflow: {
         [runID: string]: WorkflowRun
       }
@@ -247,6 +250,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       formatter: [],
       vcs: undefined,
       actor: {},
+      harness_phase: {},
       workflow: {},
       global_stats: undefined,
     })
@@ -647,6 +651,15 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
             last_turn_time: event.properties.lastTurnTime,
             time_updated: Date.now(),
           })
+          break
+        }
+
+        default: {
+          const e = event as { type: string; properties: { sessionID: string; agentID: string; phase: string } }
+          if (e.type === "harness.phase_changed") {
+            const key = `${e.properties.sessionID}:${e.properties.agentID}`
+            setStore("harness_phase", key, e.properties.phase)
+          }
           break
         }
 
