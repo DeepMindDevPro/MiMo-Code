@@ -115,3 +115,7 @@ start-integrated.sh.bak.*
 
 # Migration SQL files (pre-commit hook blocks *.sql as sensitive; verify before committing)
 packages/opencode/migration/**/*.sql
+
+# bun.lock (pre-commit hook blocks >1MB files)
+bun.lock
+packages/*/bun.lock
